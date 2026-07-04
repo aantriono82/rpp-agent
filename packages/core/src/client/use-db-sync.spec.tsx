@@ -1,0 +1,515 @@
+// @vitest-environment happy-dom
+
+import React, { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  subscribeSyncEvents,
+  useDbSync,
+  useScreenRefreshKey,
+  _resetSyncTransportRegistryForTests,
+  type SyncEvent,
+} from "./use-db-sync.js";
+
+class QueryClientProbe {
+  queries = [
+    { queryKey: ["sql-chart", "panel-1"] },
+    { queryKey: ["sql-dashboards-sidebar"] },
+  ];
+  calls: Array<
+    | {
+        queryKey?: string[];
+        predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+      }
+    | undefined
+  > = [];
+
+  invalidateQueries(opts?: {
+    queryKey?: string[];
+    predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+  }) {
+    this.calls.push(opts);
+  }
+}
+
+function SyncProbe({
+  queryClient,
+  actionInvalidatePredicate,
+}: {
+  queryClient: QueryClientProbe;
+  actionInvalidatePredicate?: (query: {
+    queryKey: readonly unknown[];
+  }) => boolean;
+}) {
+  useDbSync({
+    queryClient,
+    sseUrl: false,
+    interval: 50,
+    pauseWhenHidden: false,
+    actionInvalidatePredicate,
+  });
+  return null;
+}
+
+let screenKeyValue = 0;
+function ScreenKeyProbe() {
+  const k = useScreenRefreshKey({
+    sseUrl: false,
+    interval: 50,
+    pauseWhenHidden: false,
+  });
+  screenKeyValue = k;
+  return null;
+}
+
+async function renderWithEvent(event: Record<string, unknown>) {
+  const queryClient = new QueryClientProbe();
+  const fetchMock = vi.fn(
+    async () =>
+      new Response(
+        JSON.stringify({ version: event.version ?? 1, events: [event] }),
+      ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(<SyncProbe queryClient={queryClient} />);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  return { container, fetchMock, queryClient, root };
+}
+
+describe("useDbSync", () => {
+  let roots: Root[] = [];
+  let containers: HTMLDivElement[] = [];
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    _resetSyncTransportRegistryForTests();
+    screenKeyValue = 0;
+  });
+
+  afterEach(() => {
+    for (const root of roots) {
+      act(() => root.unmount());
+    }
+    for (const container of containers) {
+      container.remove();
+    }
+    roots = [];
+    containers = [];
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    _resetSyncTransportRegistryForTests();
+  });
+
+  it("broadly invalidates active queries for action events", async () => {
+    const result = await renderWithEvent({
+      version: 1,
+      source: "action",
+      type: "change",
+      key: "create-project",
+    });
+    roots.push(result.root);
+    containers.push(result.container);
+
+    expect(result.fetchMock).toHaveBeenCalled();
+    expect(result.queryClient.calls).toContainEqual(undefined);
+    expect(result.queryClient.calls).toContainEqual({ queryKey: ["action"] });
+  });
+
+  it("can scope the broad action invalidate away from expensive query keys", async () => {
+    const queryClient = new QueryClientProbe();
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            version: 1,
+            events: [{ version: 1, source: "action", type: "change" }],
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      root.render(
+        <SyncProbe
+          queryClient={queryClient}
+          actionInvalidatePredicate={(query) =>
+            query.queryKey[0] !== "sql-chart"
+          }
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const broadCall = queryClient.calls.find((call) => call?.predicate);
+    expect(broadCall?.predicate?.(queryClient.queries[0])).toBe(false);
+    expect(broadCall?.predicate?.(queryClient.queries[1])).toBe(true);
+    expect(queryClient.calls).toContainEqual({ queryKey: ["action"] });
+  });
+
+  it("keeps non-action events on targeted framework invalidations", async () => {
+    const result = await renderWithEvent({
+      version: 1,
+      source: "settings",
+      type: "change",
+      key: "*",
+    });
+    roots.push(result.root);
+    containers.push(result.container);
+
+    expect(result.fetchMock).toHaveBeenCalled();
+    expect(result.queryClient.calls).not.toContainEqual(undefined);
+    expect(result.queryClient.calls).toContainEqual({ queryKey: ["action"] });
+  });
+
+  it("backs off polling after repeated failures and resets on success", async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClientProbe();
+    let failing = true;
+    const fetchMock = vi.fn(async () =>
+      failing
+        ? new Response("oops", { status: 500 })
+        : new Response(JSON.stringify({ version: 1, events: [] })),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      root.render(<SyncProbe queryClient={queryClient} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Mount poll = failure #1.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Base interval is 50ms, but after one failure the next poll is delayed
+    // to 50 * 2^1 = 100ms — advancing past the base interval alone must NOT
+    // trigger another poll.
+    await act(async () => {
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(50); // 110ms total ≥ 100ms backoff
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Failure #2 → next delay 50 * 2^2 = 200ms.
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    failing = false;
+    await act(async () => {
+      vi.advanceTimersByTime(60); // crosses the 200ms mark → poll #3 succeeds
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Success resets the backoff to the base 50ms interval.
+    await act(async () => {
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("subscribeSyncEvents shares the transport and reports SSE state on join", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            version: 7,
+            events: [{ version: 7, source: "collab", docId: "d1" }],
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const received: SyncEvent[] = [];
+    const sseStates: boolean[] = [];
+    const unsubscribe = subscribeSyncEvents({
+      onEvents: (events) => received.push(...events),
+      onSseStateChange: (connected) => sseStates.push(connected),
+      sseUrl: false,
+      interval: 50,
+      pauseWhenHidden: false,
+    });
+
+    // Joining reports the current SSE state immediately (disabled here).
+    expect(sseStates).toEqual([false]);
+
+    // The transport polls on start; events fan out to plain subscribers.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fetchMock).toHaveBeenCalled();
+    expect(
+      received.some(
+        (event) => event.source === "collab" && event.docId === "d1",
+      ),
+    ).toBe(true);
+
+    unsubscribe();
+  });
+
+  it("backs off polling after an auth failure", async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClientProbe();
+    const fetchMock = vi.fn(
+      async () =>
+        new Response("Unauthorized", {
+          status: 401,
+          statusText: "Unauthorized",
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      root.render(<SyncProbe queryClient={queryClient} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores poll results that resolve after unmount", async () => {
+    const queryClient = new QueryClientProbe();
+    let resolvePoll:
+      | ((response: Response | PromiseLike<Response>) => void)
+      | null = null;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<SyncProbe queryClient={queryClient} />);
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+
+    await act(async () => {
+      resolvePoll!(
+        new Response(
+          JSON.stringify({
+            version: 1,
+            events: [{ version: 1, source: "action", type: "change" }],
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(queryClient.calls).toEqual([]);
+    container.remove();
+  });
+
+  // -------------------------------------------------------------------------
+  // Shared transport regression tests
+  // -------------------------------------------------------------------------
+
+  it("uses a single fetch when useDbSync and useScreenRefreshKey are both mounted", async () => {
+    const queryClient = new QueryClientProbe();
+    let callCount = 0;
+    const fetchMock = vi.fn(async () => {
+      callCount++;
+      return new Response(
+        JSON.stringify({
+          version: callCount,
+          events: [{ version: callCount, source: "action", type: "change" }],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    function BothHooks() {
+      useDbSync({
+        queryClient,
+        sseUrl: false,
+        interval: 50,
+        pauseWhenHidden: false,
+      });
+      useScreenRefreshKey({
+        sseUrl: false,
+        interval: 50,
+        pauseWhenHidden: false,
+      });
+      return null;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      root.render(<BothHooks />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Both hooks share the same transport — only ONE fetch call for the
+    // initial poll, not two.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("fans events to both useDbSync and useScreenRefreshKey subscribers", async () => {
+    const queryClient = new QueryClientProbe();
+    let capturedScreenKey = 0;
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            version: 1,
+            events: [
+              { version: 1, source: "action", type: "change" },
+              { version: 2, source: "screen-refresh" },
+            ],
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    function BothHooks() {
+      useDbSync({
+        queryClient,
+        sseUrl: false,
+        interval: 50,
+        pauseWhenHidden: false,
+      });
+      const k = useScreenRefreshKey({
+        sseUrl: false,
+        interval: 50,
+        pauseWhenHidden: false,
+      });
+      capturedScreenKey = k;
+      return null;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      root.render(<BothHooks />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // useDbSync received the action event.
+    expect(queryClient.calls).toContainEqual({ queryKey: ["action"] });
+    // useScreenRefreshKey received the screen-refresh event.
+    expect(capturedScreenKey).toBe(1);
+  });
+
+  it("creates a fresh transport after all subscribers unmount", async () => {
+    let fetchCallCount = 0;
+    const fetchMock = vi.fn(async () => {
+      fetchCallCount++;
+      return new Response(
+        JSON.stringify({
+          version: fetchCallCount,
+          events: [{ version: fetchCallCount, source: "action" }],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const qc1 = new QueryClientProbe();
+    const container1 = document.createElement("div");
+    document.body.appendChild(container1);
+    const root1 = createRoot(container1);
+
+    await act(async () => {
+      root1.render(<SyncProbe queryClient={qc1} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const afterFirst = fetchCallCount;
+    expect(afterFirst).toBeGreaterThanOrEqual(1);
+
+    // Unmount — transport tears down and registry entry is cleared.
+    act(() => root1.unmount());
+    container1.remove();
+
+    // Re-mount should start a fresh transport (new poll from version 0).
+    fetchCallCount = 0;
+    const qc2 = new QueryClientProbe();
+    const container2 = document.createElement("div");
+    document.body.appendChild(container2);
+    const root2 = createRoot(container2);
+    roots.push(root2);
+    containers.push(container2);
+
+    await act(async () => {
+      root2.render(<SyncProbe queryClient={qc2} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // New transport polls again from scratch.
+    expect(fetchCallCount).toBeGreaterThanOrEqual(1);
+  });
+});

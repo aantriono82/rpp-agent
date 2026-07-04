@@ -1,0 +1,1489 @@
+import { BlockRegistryProvider } from "@agent-native/core/blocks";
+import {
+  useCollaborativeDoc,
+  generateTabId,
+  emailToColor,
+  emailToName,
+  useAvatarUrl,
+  useSession,
+  useT,
+  agentNativePath,
+  type CollabUser,
+} from "@agent-native/core/client";
+import type { Document, DocumentSyncStatus } from "@shared/api";
+import { IconArrowLeft, IconDatabase } from "@tabler/icons-react";
+import { IconLock } from "@tabler/icons-react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { ClipboardEvent, MutableRefObject } from "react";
+import { useNavigate } from "react-router";
+import { toast } from "sonner";
+
+import {
+  contentBlockRegistry,
+  createContentBlockRenderContext,
+} from "@/blocks/contentBlockRegistry";
+import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useComments } from "@/hooks/use-comments";
+import { useProcessBuilderBodyHydration } from "@/hooks/use-content-database";
+import {
+  useDocument,
+  useDocuments,
+  useUpdateDocument,
+} from "@/hooks/use-documents";
+import { useLocalStorage } from "@/hooks/use-local-storage";
+import {
+  documentSyncStatusQueryKey,
+  useDocumentSyncStatus,
+  usePushDocumentToNotion,
+} from "@/hooks/use-notion";
+import {
+  canWriteLinkedLocalSource,
+  readDocumentFromLinkedLocalSource,
+  writeDocumentToLinkedLocalSource,
+} from "@/lib/local-content-source-files";
+import { cn } from "@/lib/utils";
+
+import type { CommentTextAnchor } from "./comment-anchors";
+import { CommentsSidebar } from "./CommentsSidebar";
+import { DocumentBlockFields } from "./DocumentBlockFields";
+import { DocumentDatabase } from "./DocumentDatabase";
+import { DocumentProperties } from "./DocumentProperties";
+import { DocumentToolbar } from "./DocumentToolbar";
+import { EmojiPicker } from "./EmojiPicker";
+import { NotionConflictBanner } from "./NotionConflictBanner";
+import {
+  normalizeTitleText,
+  stripMarkdownHeadingPrefixFromTitlePaste,
+} from "./title-text";
+import { VisualEditor } from "./VisualEditor";
+import type { NotionPageLink } from "./VisualEditor";
+
+const TAB_ID = generateTabId();
+
+interface DocumentEditorProps {
+  documentId: string;
+}
+
+type FieldSaveWatermark = { title: string; updatedAt: string | null };
+type ContentSaveWatermark = { content: string; updatedAt: string | null };
+
+function adoptConfirmedSaveWatermarks({
+  saved,
+  savedAt,
+  title,
+  content,
+  updates,
+  lastSavedTitleRef,
+  lastSavedContentRef,
+}: {
+  saved: Document | undefined;
+  savedAt: string;
+  title: string;
+  content: string;
+  updates: {
+    title?: string;
+    content?: string;
+    icon?: string | null;
+  };
+  lastSavedTitleRef: MutableRefObject<FieldSaveWatermark>;
+  lastSavedContentRef: MutableRefObject<ContentSaveWatermark>;
+}) {
+  if (updates.title !== undefined) {
+    lastSavedTitleRef.current = { title, updatedAt: savedAt };
+  } else if (
+    (updates.content !== undefined || updates.icon !== undefined) &&
+    saved?.title === lastSavedTitleRef.current.title
+  ) {
+    lastSavedTitleRef.current = {
+      ...lastSavedTitleRef.current,
+      updatedAt: savedAt,
+    };
+  }
+  if (updates.content !== undefined) {
+    lastSavedContentRef.current = { content, updatedAt: savedAt };
+  } else if (
+    (updates.title !== undefined || updates.icon !== undefined) &&
+    saved?.content === lastSavedContentRef.current.content
+  ) {
+    lastSavedContentRef.current = {
+      ...lastSavedContentRef.current,
+      updatedAt: savedAt,
+    };
+  }
+}
+
+function DocumentEditorSkeleton() {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+        <div className="flex items-center gap-2">
+          <Skeleton className="h-6 w-6 rounded-md" />
+          <Skeleton className="h-4 w-36" />
+        </div>
+        <div className="flex items-center gap-2">
+          <Skeleton className="h-7 w-20 rounded-md" />
+          <Skeleton className="h-7 w-7 rounded-md" />
+          <Skeleton className="h-7 w-7 rounded-md" />
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <div className="mx-auto w-full max-w-3xl px-4 pt-14 pb-16 sm:px-8 md:px-16 md:pt-16">
+          <Skeleton className="mb-4 h-12 w-12 rounded-lg" />
+          <Skeleton className="h-11 w-2/3 rounded-md" />
+          <div className="space-y-3 pt-12">
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-11/12" />
+            <Skeleton className="h-4 w-5/6" />
+            <Skeleton className="h-4 w-3/4" />
+          </div>
+          <div className="space-y-3 pt-8">
+            <Skeleton className="h-4 w-10/12" />
+            <Skeleton className="h-4 w-4/5" />
+            <Skeleton className="h-4 w-7/12" />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DocumentUnavailable({ onOpenHome }: { onOpenHome: () => void }) {
+  const t = useT();
+
+  return (
+    <div className="flex min-h-0 flex-1 items-center justify-center bg-background px-6">
+      <div className="flex max-w-sm flex-col items-center text-center">
+        <div className="mb-5 flex size-12 items-center justify-center rounded-xl border border-border bg-muted text-muted-foreground">
+          <IconLock size={22} />
+        </div>
+        <h1 className="text-2xl font-semibold tracking-normal">
+          {t("empty.documentUnavailable")}
+        </h1>
+        <p className="mt-3 text-sm leading-6 text-muted-foreground">
+          {t("empty.documentUnavailableDescription")}
+        </p>
+        <Button className="mt-6" variant="outline" onClick={onOpenHome}>
+          {t("empty.goToDocuments")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Outer wrapper: gates the editor on the document fetch so collab + comments
+ * only mount once we know the doc exists. Otherwise an invalid id triggers
+ * an infinite spinner plus repeating 404/403 polls in the console.
+ */
+export function DocumentEditor({ documentId }: DocumentEditorProps) {
+  const { data: document, isError } = useDocument(documentId);
+  const navigate = useNavigate();
+
+  if (isError && !document) {
+    return <DocumentUnavailable onOpenHome={() => navigate("/")} />;
+  }
+
+  // If we have a doc (real or optimistic from create) render the editor —
+  // an `isError` blip during a just-fired create shouldn't flash "not found".
+  if (!document) {
+    return <DocumentEditorSkeleton />;
+  }
+
+  return <DocumentEditorBody documentId={documentId} document={document} />;
+}
+
+interface DocumentEditorBodyProps {
+  documentId: string;
+  document: Document;
+}
+
+type PendingDocumentSave = {
+  title: string;
+  content: string;
+  save: (
+    title: string,
+    content: string,
+    options?: DocumentSaveOptions,
+  ) => unknown | Promise<unknown>;
+  canEditWhenQueued: boolean;
+  timeout: ReturnType<typeof setTimeout>;
+};
+
+type DocumentSaveOptions = {
+  allowQueuedSave?: boolean;
+};
+
+type DocumentSaveResult = {
+  contentPersisted: boolean;
+};
+
+function useMinViewportWidth(minWidth: number) {
+  const [matches, setMatches] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const query = window.matchMedia(`(min-width: ${minWidth}px)`);
+    const update = () => setMatches(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, [minWidth]);
+
+  return matches;
+}
+
+export function documentEditorTitleRegionClassName(hasDatabase: boolean) {
+  if (hasDatabase) {
+    return cn(
+      "shrink-0 w-full max-w-none px-4 pt-14 pb-2 sm:px-8 sm:pt-7 lg:px-10 group/title",
+    );
+  }
+
+  return cn(
+    "shrink-0 w-full max-w-3xl mx-auto px-4 pt-14 sm:px-8 md:px-16 md:pt-16 group/title",
+    "pb-8",
+  );
+}
+
+export function documentEditorDatabaseRegionClassName() {
+  return "shrink-0 min-w-0 w-full max-w-none px-4 pb-8 sm:px-8 lg:px-10";
+}
+
+export function documentEditorDefaultIconKind(
+  document: Pick<Document, "database">,
+) {
+  return document.database ? "database" : null;
+}
+
+export function databaseMembershipDatabaseTitle(
+  membership: Document["databaseMembership"],
+) {
+  return membership?.databaseTitle?.trim() || "Untitled database";
+}
+
+export function documentEditorBreadcrumbItems(
+  document: Pick<Document, "id" | "parentId" | "title" | "icon">, // i18n-ignore type expression
+  documents: Pick<Document, "id" | "parentId" | "title" | "icon">[], // i18n-ignore type expression
+) {
+  const byId = new Map(documents.map((doc) => [doc.id, doc]));
+  const parents: { id: string; title: string; icon: string | null }[] = [];
+  const seen = new Set<string>([document.id]);
+  let parentId = document.parentId;
+
+  while (parentId) {
+    if (seen.has(parentId)) break;
+    seen.add(parentId);
+    const parent = byId.get(parentId);
+    if (!parent) break;
+    parents.unshift({
+      id: parent.id,
+      title: parent.title,
+      icon: parent.icon,
+    });
+    parentId = parent.parentId;
+  }
+
+  return [
+    ...parents,
+    {
+      id: document.id,
+      title: document.title,
+      icon: document.icon,
+    },
+  ];
+}
+
+function DatabaseMembershipBreadcrumb({
+  document,
+  onOpenDatabase,
+}: {
+  document: Document;
+  onOpenDatabase: (databaseDocumentId: string) => void;
+}) {
+  const membership = document.databaseMembership;
+  if (!membership) return null;
+
+  const databaseTitle = databaseMembershipDatabaseTitle(membership);
+
+  return (
+    <div className="mb-3 -ml-1 flex min-w-0 items-center">
+      <button
+        type="button"
+        aria-label={`Open database ${databaseTitle}`}
+        className="inline-flex h-7 max-w-full items-center gap-1.5 rounded px-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => onOpenDatabase(membership.databaseDocumentId)}
+      >
+        <IconArrowLeft className="size-3.5 shrink-0" />
+        <IconDatabase className="size-4 shrink-0" />
+        <span className="truncate">{databaseTitle}</span>
+      </button>
+    </div>
+  );
+}
+
+function DocumentEditorBody({ documentId, document }: DocumentEditorBodyProps) {
+  const t = useT();
+  const updateDocument = useUpdateDocument();
+  const queryClient = useQueryClient();
+  const processBuilderBodies = useProcessBuilderBodyHydration(
+    document.databaseMembership?.databaseDocumentId ?? documentId,
+  );
+  const canEdit = document.canEdit ?? true;
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  // The block render context (asset/upload resolvers, inline markdown reader,
+  // panel popover) is stable for the editor's lifetime. Created once here and
+  // provided alongside the content block registry so every registry block in the
+  // editor subtree renders through the same wiring.
+  const blockRenderContext = useMemo(
+    () => createContentBlockRenderContext({ documentId, canEdit }),
+    [documentId, canEdit],
+  );
+  const navigate = useNavigate();
+  const documentsQuery = useDocuments();
+  const documents: Document[] = documentsQuery.data ?? [];
+  // Shared with DocumentToolbar via the same localStorage key — both read it.
+  const [autoSync] = useLocalStorage(`notion-auto-sync:${documentId}`, false);
+  const isLocalFileDocument = document.source?.mode === "local-files";
+  const isLinkedLocalSourceDocument = canWriteLinkedLocalSource(
+    documentId,
+    document.source,
+  );
+  // Polls Notion sync status to drive the conflict banner / sync bar and the
+  // push-on-save path below (read via the query cache, not this return value).
+  useDocumentSyncStatus(canEdit && !isLocalFileDocument ? documentId : null, {
+    autoSync,
+  });
+  const pushDocumentToNotion = usePushDocumentToNotion(documentId);
+  const [localTitle, setLocalTitle] = useState("");
+  const [localContent, setLocalContent] = useState("");
+  const [localContentUpdatedAt, setLocalContentUpdatedAt] = useState<
+    string | null
+  >(document.updatedAt ?? null);
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const promotedBuilderBodyRef = useRef<string | null>(null);
+  const pendingDocumentSaveRef = useRef<PendingDocumentSave | null>(null);
+  // Separate freshness watermarks for title and content so that a content save
+  // never suppresses adopting a newer external title and vice versa.
+  const lastSavedTitleRef = useRef<{ title: string; updatedAt: string | null }>(
+    { title: "", updatedAt: null },
+  );
+  const lastSavedContentRef = useRef<{
+    content: string;
+    updatedAt: string | null;
+  }>({ content: "", updatedAt: null });
+  const isInitializedRef = useRef(false);
+  const prevDocIdRef = useRef<string | null>(null);
+  const localTitleRef = useRef(localTitle);
+  localTitleRef.current = localTitle;
+  const localContentRef = useRef(localContent);
+  localContentRef.current = localContent;
+  const localSourceWriteErrorShownRef = useRef(false);
+  const documentUpdatedAtRef = useRef<string | null>(
+    document.updatedAt ?? null,
+  );
+  documentUpdatedAtRef.current = document.updatedAt ?? null;
+  const handleBackgroundSaveError = useCallback(
+    (error: unknown) => {
+      toast.error(t("empty.genericError"), {
+        description:
+          error instanceof Error ? error.message : t("empty.genericError"),
+      });
+    },
+    [t],
+  );
+
+  useEffect(() => {
+    const membership = document.databaseMembership;
+    const hydration = membership?.bodyHydration;
+    if (
+      !membership?.sourceId ||
+      !hydration ||
+      (hydration.status !== "pending" && hydration.status !== "error")
+    ) {
+      return;
+    }
+    const promotionKey = `${membership.sourceId}:${documentId}:${hydration.status}:${hydration.version ?? ""}`;
+    if (promotedBuilderBodyRef.current === promotionKey) return;
+    promotedBuilderBodyRef.current = promotionKey;
+    processBuilderBodies.mutate({
+      sourceId: membership.sourceId,
+      documentId,
+      limit: 1,
+    });
+  }, [document.databaseMembership, documentId, processBuilderBodies.mutate]);
+  const titleFocusedRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLTextAreaElement>(null);
+  const shouldFocusTitleRef = useRef(false);
+  const notionPageLinks = useMemo<NotionPageLink[]>(
+    () =>
+      documents.map((doc) => ({
+        notionPageId: doc.notionPageId || doc.id,
+        documentId: doc.id,
+        title: doc.title || "Untitled",
+        icon: doc.icon,
+      })),
+    [documents],
+  );
+  const handleOpenNotionPageLink = useCallback(
+    (linkedDocumentId: string) => {
+      navigate(`/page/${linkedDocumentId}`, { flushSync: true });
+    },
+    [navigate],
+  );
+
+  // Per-field freshness: an external write is authoritative when the server
+  // updatedAt is newer than the last value this client saved for THAT field.
+  // Separate watermarks prevent a content save from suppressing adoption of a
+  // newer external title, and vice versa (the original shared-watermark bug).
+  const titleExternalIsNewer =
+    !lastSavedTitleRef.current.updatedAt ||
+    (!!document.updatedAt &&
+      document.updatedAt > lastSavedTitleRef.current.updatedAt);
+  const contentExternalIsNewer =
+    !lastSavedContentRef.current.updatedAt ||
+    (!!document.updatedAt &&
+      document.updatedAt > lastSavedContentRef.current.updatedAt);
+
+  useLayoutEffect(() => {
+    const textarea = titleInputRef.current;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = `${textarea.scrollHeight}px`;
+  }, [localTitle]);
+
+  // Current user info for cursor labels
+  const { session } = useSession();
+  const currentUserAvatarUrl = useAvatarUrl(session?.email);
+  const currentUser: CollabUser | undefined = session?.email
+    ? {
+        name: emailToName(session.email),
+        email: session.email,
+        color: emailToColor(session.email),
+        avatarUrl: currentUserAvatarUrl ?? undefined,
+      }
+    : undefined;
+
+  // Live collaboration for everyone who can open the doc — editors and viewers
+  // alike. Viewers join the shared Y.Doc read-only: they see live keystrokes,
+  // cursors, and presence (Google-Docs style) instead of a lagging SQL snapshot.
+  // The server enforces the split — collab READ routes (state / awareness GET /
+  // users) require viewer access, WRITE routes (update) require editor — so a
+  // viewer's client can subscribe but never push. The editor stays non-editable
+  // for viewers (see `editable={canEdit}` below), and VisualEditor additionally
+  // neutralizes every local Y.Doc mutation for viewers (no seed, no reconcile
+  // apply) so a read-only client can never originate a rejected `/update` POST.
+  // Local-file documents are still excluded (they have no SQL-backed collab doc).
+  const collabEnabled = !isLocalFileDocument;
+  const {
+    ydoc,
+    awareness,
+    isLoading: collabLoading,
+    activeUsers,
+    agentActive,
+    agentPresent,
+  } = useCollaborativeDoc({
+    docId: collabEnabled ? documentId : "",
+    requestSource: TAB_ID,
+    user: currentUser,
+  });
+
+  // Initialize from fetched document, reset on document switch
+  useEffect(() => {
+    if (!document) return;
+    if (prevDocIdRef.current !== documentId) {
+      prevDocIdRef.current = documentId;
+      isInitializedRef.current = false;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+        pendingDocumentSaveRef.current = null;
+      }
+    }
+    if (!isInitializedRef.current) {
+      setLocalTitle(document.title);
+      setLocalContent(document.content);
+      setLocalContentUpdatedAt(document.updatedAt ?? null);
+      lastSavedTitleRef.current = {
+        title: document.title,
+        updatedAt: document.updatedAt ?? null,
+      };
+      lastSavedContentRef.current = {
+        content: document.content,
+        updatedAt: document.updatedAt ?? null,
+      };
+      isInitializedRef.current = true;
+      if (!document.title) {
+        shouldFocusTitleRef.current = true;
+      }
+    }
+  }, [document, documentId]);
+
+  useEffect(() => {
+    if (!isInitializedRef.current || !isLinkedLocalSourceDocument) {
+      return;
+    }
+
+    let cancelled = false;
+    readDocumentFromLinkedLocalSource(document)
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.ok) {
+          toast.error(t("editor.couldNotReadLocalSourceFile"), {
+            description: result.error,
+          });
+          return;
+        }
+
+        const fileDocument = result.document;
+        setLocalTitle(fileDocument.title);
+        setLocalContent(fileDocument.content);
+        setLocalContentUpdatedAt(result.updatedAt);
+        lastSavedTitleRef.current = {
+          title: fileDocument.title,
+          updatedAt: result.updatedAt,
+        };
+        lastSavedContentRef.current = {
+          content: fileDocument.content,
+          updatedAt: result.updatedAt,
+        };
+        queryClient.setQueryData(
+          ["action", "get-document", { id: documentId }],
+          (old: Document | undefined) =>
+            old && typeof old === "object" ? { ...old, ...fileDocument } : old,
+        );
+        queryClient.setQueryData(
+          ["action", "list-documents", undefined],
+          (old: any) => {
+            const docs = old?.documents ?? (Array.isArray(old) ? old : null);
+            if (!Array.isArray(docs)) return old;
+            const nextDocs = docs.map((doc: Document) =>
+              doc.id === documentId ? { ...doc, ...fileDocument } : doc,
+            );
+            return Array.isArray(old)
+              ? nextDocs
+              : { ...old, documents: nextDocs };
+          },
+        );
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        toast.error(t("editor.couldNotReadLocalSourceFile"), {
+          description:
+            error instanceof Error ? error.message : t("empty.genericError"),
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    documentId,
+    document.source?.path,
+    isLinkedLocalSourceDocument,
+    queryClient,
+  ]);
+
+  // NOTE: External body changes (agent edit, Notion pull, update-document) are
+  // reconciled into the editor by VisualEditor via its content prop + the
+  // updatedAt gate. The effects below keep DocumentEditor's own mirror
+  // (localTitle for the title field, localContent for export/toolbar) in step.
+
+  // Pick up external title changes (agent edit, Notion pull). Adopt when this
+  // client has no unsaved local title edit, OR when the server value is a
+  // genuinely newer external write — but never yank a title the user is
+  // actively editing.
+  useEffect(() => {
+    if (!document || !isInitializedRef.current) return;
+    if (isLinkedLocalSourceDocument) return;
+    const serverTitle = document.title;
+    const lastSaved = lastSavedTitleRef.current;
+    if (serverTitle === lastSaved.title) return;
+    const adopt =
+      localTitle === lastSaved.title ||
+      (titleExternalIsNewer && !titleFocusedRef.current);
+    if (adopt) {
+      setLocalTitle(serverTitle);
+      lastSavedTitleRef.current = {
+        title: serverTitle,
+        updatedAt: document.updatedAt ?? lastSaved.updatedAt,
+      };
+    }
+  }, [document, isLinkedLocalSourceDocument, titleExternalIsNewer, localTitle]);
+
+  // Pick up external body changes for the export/toolbar mirror. Adopt when
+  // there's no unsaved local divergence, or when the server is genuinely newer;
+  // clear any pending save so a stale autosave can't overwrite the fresh body.
+  useEffect(() => {
+    if (!document || !isInitializedRef.current) return;
+    if (isLinkedLocalSourceDocument) return;
+    const serverContent = document.content;
+    const lastSaved = lastSavedContentRef.current;
+    if (serverContent === lastSaved.content) return;
+    const adopt = localContent === lastSaved.content || contentExternalIsNewer;
+    if (adopt) {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+        pendingDocumentSaveRef.current = null;
+      }
+      setLocalContent(serverContent);
+      lastSavedContentRef.current = {
+        content: serverContent,
+        updatedAt: document.updatedAt ?? lastSaved.updatedAt,
+      };
+    }
+  }, [
+    document,
+    isLinkedLocalSourceDocument,
+    contentExternalIsNewer,
+    localContent,
+  ]);
+
+  // When polling/SSE refetches confirm the server now matches local editor
+  // state, acknowledge it as saved (and adopt its updatedAt watermark). This
+  // keeps later agent/action updates from being mistaken for conflicts with
+  // stale "unsaved" local text.
+  useEffect(() => {
+    if (!document || !isInitializedRef.current) return;
+    if (isLinkedLocalSourceDocument) return;
+    const titleMatchesLocal = document.title === localTitle;
+    const contentMatchesLocal = document.content === localContent;
+
+    if (titleMatchesLocal) {
+      lastSavedTitleRef.current = {
+        title: document.title,
+        updatedAt: document.updatedAt ?? lastSavedTitleRef.current.updatedAt,
+      };
+    }
+    if (contentMatchesLocal) {
+      lastSavedContentRef.current = {
+        content: document.content,
+        updatedAt: document.updatedAt ?? lastSavedContentRef.current.updatedAt,
+      };
+    }
+  }, [document, isLinkedLocalSourceDocument, localTitle, localContent]);
+
+  const persistDocumentUpdates = useCallback(
+    async (
+      updates: {
+        title?: string;
+        content?: string;
+        icon?: string | null;
+      },
+      options: DocumentSaveOptions = {},
+    ): Promise<Document> => {
+      if (!options.allowQueuedSave && !canEditRef.current) return document;
+
+      const localSource = document.source;
+      const isLinkedLocalSource = canWriteLinkedLocalSource(
+        documentId,
+        localSource,
+      );
+      const nextSavedAt = new Date().toISOString();
+      const fileFirstDocument: Document = {
+        ...document,
+        title: updates.title ?? localTitleRef.current,
+        content: updates.content ?? localContentRef.current,
+        icon: updates.icon !== undefined ? updates.icon : document.icon,
+        updatedAt: nextSavedAt,
+        source: localSource,
+      };
+
+      if (isLinkedLocalSource) {
+        const result = await writeDocumentToLinkedLocalSource(
+          fileFirstDocument,
+          localSource,
+        );
+        if (!result.ok) {
+          if (!localSourceWriteErrorShownRef.current) {
+            toast.error(t("editor.couldNotSaveLocalFile"), {
+              description: result.error,
+            });
+            localSourceWriteErrorShownRef.current = true;
+          }
+          throw new Error(result.error);
+        }
+        localSourceWriteErrorShownRef.current = false;
+        setLocalContentUpdatedAt(nextSavedAt);
+      }
+
+      try {
+        return await updateDocument.mutateAsync({
+          id: documentId,
+          ...updates,
+        });
+      } catch (error) {
+        if (!isLinkedLocalSource) throw error;
+        toast.warning(t("editor.localFileSavedHistoryNotUpdated"), {
+          description:
+            error instanceof Error ? error.message : t("empty.genericError"),
+        });
+        queryClient.setQueryData(
+          ["action", "get-document", { id: documentId }],
+          fileFirstDocument,
+        );
+        queryClient.invalidateQueries({
+          queryKey: ["action", "list-documents"],
+        });
+        return fileFirstDocument;
+      }
+    },
+    [document, documentId, queryClient, updateDocument],
+  );
+
+  const saveDocumentImmediately = useCallback(
+    async (
+      title: string,
+      content: string,
+      options: DocumentSaveOptions = {},
+    ): Promise<DocumentSaveResult> => {
+      // Never clobber a newer server version (e.g. an agent edit we haven't
+      // reconciled into the editor yet) with the editor's current — possibly
+      // stale — content. Guard per-field using the field's own watermark.
+      const titleIsStale =
+        !isLinkedLocalSourceDocument &&
+        documentUpdatedAtRef.current &&
+        lastSavedTitleRef.current.updatedAt &&
+        documentUpdatedAtRef.current > lastSavedTitleRef.current.updatedAt;
+      const contentIsStale =
+        !isLinkedLocalSourceDocument &&
+        documentUpdatedAtRef.current &&
+        lastSavedContentRef.current.updatedAt &&
+        documentUpdatedAtRef.current > lastSavedContentRef.current.updatedAt;
+
+      const updates: Record<string, string> = {};
+      if (title !== lastSavedTitleRef.current.title && !titleIsStale)
+        updates.title = title;
+      const contentChanged = content !== lastSavedContentRef.current.content;
+      if (contentChanged && !contentIsStale) updates.content = content;
+      if (Object.keys(updates).length === 0) {
+        return { contentPersisted: !contentChanged };
+      }
+
+      const saved = await persistDocumentUpdates(updates, options);
+      // Adopt the server updatedAt per saved field.
+      const savedAt = saved?.updatedAt ?? new Date().toISOString();
+      adoptConfirmedSaveWatermarks({
+        saved,
+        savedAt,
+        title,
+        content,
+        updates,
+        lastSavedTitleRef,
+        lastSavedContentRef,
+      });
+
+      // Push-on-save: when auto-sync is on, trigger a Notion push
+      // immediately after the save lands in SQL. This eliminates the
+      // off-by-one race where a fixed-interval poll could fire between
+      // the debounce and the next save, reading the previous content.
+      // Pulls remain driven by the polling refetch in useDocumentSyncStatus.
+      if (autoSync) {
+        const status = queryClient.getQueryData<DocumentSyncStatus>(
+          documentSyncStatusQueryKey(documentId, { autoSync }),
+        );
+        if (status?.pageId && !status.hasConflict) {
+          try {
+            const next = await pushDocumentToNotion.mutateAsync({
+              documentId,
+            });
+            queryClient.setQueryData(
+              documentSyncStatusQueryKey(documentId, { autoSync }),
+              next,
+            );
+          } catch {
+            // Non-fatal — next polling refetch will surface any error.
+          }
+        }
+      }
+      return {
+        contentPersisted: !contentChanged || updates.content !== undefined,
+      };
+    },
+    [
+      documentId,
+      autoSync,
+      isLinkedLocalSourceDocument,
+      persistDocumentUpdates,
+      pushDocumentToNotion,
+      queryClient,
+    ],
+  );
+  const flushPendingDocumentSave = useCallback(
+    (pending: PendingDocumentSave) => {
+      if (!pending.canEditWhenQueued) return;
+      void Promise.resolve(
+        pending.save(pending.title, pending.content, {
+          allowQueuedSave: true,
+        }),
+      ).catch(handleBackgroundSaveError);
+    },
+    [handleBackgroundSaveError],
+  );
+  const debouncedSave = useCallback(
+    (title: string, content: string) => {
+      if (!canEditRef.current) return;
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      const pending: PendingDocumentSave = {
+        title,
+        content,
+        save: saveDocumentImmediately,
+        canEditWhenQueued: canEditRef.current,
+        timeout: setTimeout(() => {
+          if (pendingDocumentSaveRef.current === pending) {
+            pendingDocumentSaveRef.current = null;
+          }
+          saveTimeoutRef.current = null;
+          flushPendingDocumentSave(pending);
+        }, 500),
+      };
+      pendingDocumentSaveRef.current = pending;
+      saveTimeoutRef.current = pending.timeout;
+    },
+    [flushPendingDocumentSave, saveDocumentImmediately],
+  );
+
+  useEffect(() => {
+    return () => {
+      const pending = pendingDocumentSaveRef.current;
+      if (!pending) return;
+      clearTimeout(pending.timeout);
+      saveTimeoutRef.current = null;
+      pendingDocumentSaveRef.current = null;
+      flushPendingDocumentSave(pending);
+    };
+  }, [documentId, flushPendingDocumentSave]);
+
+  useEffect(() => {
+    if (canEdit) return;
+    const pending = pendingDocumentSaveRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    saveTimeoutRef.current = null;
+    pendingDocumentSaveRef.current = null;
+    flushPendingDocumentSave(pending);
+  }, [canEdit, documentId, flushPendingDocumentSave]);
+
+  // Last-chance flush when the tab is being hidden or torn down. A normal
+  // debounced save is an async React-Query mutation; if the page unloads before
+  // it resolves the edit is lost. On `pagehide` / `visibilitychange → hidden` we
+  // fire a `keepalive` POST straight to the update-document action so the write
+  // survives navigation/close. Local-file documents persist to disk, not this
+  // endpoint, so they fall back to the best-effort async flush.
+  useEffect(() => {
+    if (!canEdit) return;
+
+    const flushForTeardown = () => {
+      const pending = pendingDocumentSaveRef.current;
+      if (!pending || !pending.canEditWhenQueued) return;
+
+      // Local-file docs can't be flushed via keepalive fetch; best-effort only.
+      if (isLocalFileDocument || isLinkedLocalSourceDocument) {
+        flushPendingDocumentSave(pending);
+        return;
+      }
+
+      // Mirror saveDocumentImmediately's per-field stale guard + diff so we only
+      // send genuinely-changed, non-stale fields.
+      const serverUpdatedAt = documentUpdatedAtRef.current;
+      const titleIsStale =
+        !!serverUpdatedAt &&
+        !!lastSavedTitleRef.current.updatedAt &&
+        serverUpdatedAt > lastSavedTitleRef.current.updatedAt;
+      const contentIsStale =
+        !!serverUpdatedAt &&
+        !!lastSavedContentRef.current.updatedAt &&
+        serverUpdatedAt > lastSavedContentRef.current.updatedAt;
+
+      const updates: Record<string, string> = {};
+      if (pending.title !== lastSavedTitleRef.current.title && !titleIsStale) {
+        updates.title = pending.title;
+      }
+      if (
+        pending.content !== lastSavedContentRef.current.content &&
+        !contentIsStale
+      ) {
+        updates.content = pending.content;
+      }
+      if (Object.keys(updates).length === 0) return;
+
+      clearTimeout(pending.timeout);
+      saveTimeoutRef.current = null;
+      pendingDocumentSaveRef.current = null;
+
+      try {
+        const url = agentNativePath("/_agent-native/actions/update-document");
+        const body = JSON.stringify({ id: documentId, ...updates });
+        const ok = fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            // Tag as a browser-originated call (ctx.caller = "frontend") so this
+            // never lights the AI-editing flag.
+            "X-Agent-Native-Frontend": "1",
+          },
+          body,
+          keepalive: true,
+          cache: "no-store",
+        });
+        // Adopt an optimistic watermark so a re-render doesn't re-queue the same
+        // save; the server bumps updatedAt, and the next poll reconciles it.
+        const optimisticAt = new Date().toISOString();
+        if (updates.title !== undefined) {
+          lastSavedTitleRef.current = {
+            title: pending.title,
+            updatedAt: optimisticAt,
+          };
+        }
+        if (updates.content !== undefined) {
+          lastSavedContentRef.current = {
+            content: pending.content,
+            updatedAt: optimisticAt,
+          };
+        }
+        void Promise.resolve(ok).catch(() => {
+          /* Page is going away; nothing more we can do. */
+        });
+      } catch {
+        // Fall back to the async flush if the keepalive fetch couldn't start.
+        flushPendingDocumentSave(pending);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (window.document.visibilityState === "hidden") flushForTeardown();
+    };
+    window.addEventListener("pagehide", flushForTeardown);
+    window.document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flushForTeardown);
+      window.document.removeEventListener(
+        "visibilitychange",
+        onVisibilityChange,
+      );
+    };
+  }, [
+    canEdit,
+    documentId,
+    isLocalFileDocument,
+    isLinkedLocalSourceDocument,
+    flushPendingDocumentSave,
+  ]);
+
+  // Collab-aware ingest flush: the `pull-document` action writes a one-shot
+  // `flush-request-<id>` app-state key when an external agent wants to ingest
+  // the document while a live collab session is open. The DB column can lag
+  // the in-memory Y.Doc, so the open editor is the only place that can
+  // serialize the live content through its existing serializer. On seeing the
+  // key we force an immediate (non-debounced) save of the current editor
+  // state, then delete the key so `pull-document` knows the flush landed.
+  useEffect(() => {
+    if (!canEdit || isLocalFileDocument) return;
+    let active = true;
+    const flushKey = `flush-request-${documentId}`;
+    const flushPath = agentNativePath(
+      `/_agent-native/application-state/${flushKey}`,
+    );
+
+    async function poll() {
+      try {
+        const res = await fetch(flushPath);
+        if (res.ok) {
+          const pending = (await res.json()) as { id?: string } | null;
+          if (pending && active) {
+            const title = localTitleRef.current;
+            const content = localContentRef.current;
+            const updates: Record<string, string> = {};
+            if (title !== lastSavedTitleRef.current.title)
+              updates.title = title;
+            if (content !== lastSavedContentRef.current.content) {
+              updates.content = content;
+            }
+            try {
+              if (Object.keys(updates).length > 0) {
+                const saved = await persistDocumentUpdates(updates);
+                const savedAt = saved?.updatedAt ?? new Date().toISOString();
+                adoptConfirmedSaveWatermarks({
+                  saved,
+                  savedAt,
+                  title,
+                  content,
+                  updates,
+                  lastSavedTitleRef,
+                  lastSavedContentRef,
+                });
+              }
+            } finally {
+              // Acknowledge the flush even if nothing changed — the SQL row is
+              // already current, and pull-document is waiting on this delete.
+              await fetch(flushPath, {
+                method: "DELETE",
+                headers: { "X-Agent-Native-CSRF": "1" },
+              }).catch(() => {});
+            }
+          }
+        }
+      } catch {
+        // Ignore — next tick retries.
+      }
+      if (active) setTimeout(poll, 600);
+    }
+
+    const timer = setTimeout(poll, 600);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [canEdit, documentId, isLocalFileDocument, persistDocumentUpdates]);
+
+  const handleTitleChange = useCallback(
+    (newTitle: string) => {
+      if (!canEdit) return;
+      setLocalTitle(newTitle);
+      debouncedSave(newTitle, localContentRef.current);
+    },
+    [canEdit, debouncedSave],
+  );
+
+  const handleContentChange = useCallback(
+    (newContent: string) => {
+      if (!canEdit) return;
+      setLocalContent(newContent);
+      debouncedSave(localTitleRef.current, newContent);
+    },
+    [canEdit, debouncedSave],
+  );
+
+  const handleContentSaveNow = useCallback(
+    async (newContent: string) => {
+      if (!canEdit) return false;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+        pendingDocumentSaveRef.current = null;
+      }
+      localContentRef.current = newContent;
+      setLocalContent(newContent);
+      const result = await saveDocumentImmediately(
+        localTitleRef.current,
+        newContent,
+      );
+      return result.contentPersisted;
+    },
+    [canEdit, saveDocumentImmediately],
+  );
+
+  // Comments state — pending comment from text selection
+  const [pendingComment, setPendingComment] = useState<{
+    quotedText: string;
+    offsetTop: number;
+    anchor?: CommentTextAnchor;
+    range?: { from: number; to: number };
+  } | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [hoveredThreadId, setHoveredThreadId] = useState<string | null>(null);
+  const activeThreadId = hoveredThreadId ?? selectedThreadId;
+  const { data: threads, isLoading: commentsLoading } = useComments(
+    canEdit && !isLocalFileDocument ? documentId : null,
+  );
+  const hasComments =
+    !isLocalFileDocument &&
+    canEdit &&
+    ((threads?.length ?? 0) > 0 || !!pendingComment);
+  const hasCommentRailSpace = useMinViewportWidth(1024);
+  const showDesktopComments = hasComments && hasCommentRailSpace;
+  const showCommentsSheet = hasComments && canEdit && !showDesktopComments;
+
+  const handleComment = useCallback(
+    (
+      quotedText: string,
+      offsetTop: number,
+      anchor?: CommentTextAnchor,
+      range?: { from: number; to: number },
+    ) => {
+      setPendingComment({ quotedText, offsetTop, anchor, range });
+      setSelectedThreadId(null);
+      setHoveredThreadId(null);
+    },
+    [],
+  );
+
+  const clearCommentFocus = useCallback(() => {
+    setSelectedThreadId(null);
+    setHoveredThreadId(null);
+  }, []);
+
+  useEffect(() => {
+    setPendingComment(null);
+    clearCommentFocus();
+  }, [clearCommentFocus, documentId]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") clearCommentFocus();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [clearCommentFocus]);
+
+  const focusTitleEnd = useCallback(() => {
+    const textarea = titleInputRef.current;
+    if (!textarea) return;
+    textarea.focus();
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+  }, []);
+
+  const joinFirstBodyBlockToTitle = useCallback(
+    (text: string) => {
+      const trimmed = text.replace(/\s+/g, " ").trim();
+      if (trimmed) {
+        const currentTitle = localTitleRef.current.trim();
+        const nextTitle = currentTitle ? `${currentTitle} ${trimmed}` : trimmed;
+        handleTitleChange(nextTitle);
+      }
+      requestAnimationFrame(focusTitleEnd);
+    },
+    [focusTitleEnd, handleTitleChange],
+  );
+
+  const handleTitlePaste = useCallback(
+    (event: ClipboardEvent<HTMLTextAreaElement>) => {
+      if (!canEdit) return;
+
+      const pastedText = event.clipboardData.getData("text/plain");
+      if (!pastedText) return;
+
+      event.preventDefault();
+
+      const textarea = event.currentTarget;
+      const selectionStart = textarea.selectionStart;
+      const selectionEnd = textarea.selectionEnd;
+      const pastedTitle = normalizeTitleText(
+        stripMarkdownHeadingPrefixFromTitlePaste(pastedText),
+      );
+      const nextTitle = `${localTitle.slice(0, selectionStart)}${pastedTitle}${localTitle.slice(selectionEnd)}`;
+      const nextCaret = selectionStart + pastedTitle.length;
+
+      handleTitleChange(nextTitle);
+      requestAnimationFrame(() => {
+        titleInputRef.current?.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [canEdit, handleTitleChange, localTitle],
+  );
+
+  // Auto-focus title on new empty documents once collab finishes loading
+  useEffect(() => {
+    if (canEdit && !collabLoading && shouldFocusTitleRef.current) {
+      shouldFocusTitleRef.current = false;
+      requestAnimationFrame(() => titleInputRef.current?.focus());
+    }
+  });
+
+  const toolbarBreadcrumbItems = useMemo(
+    () => documentEditorBreadcrumbItems(document, documents),
+    [document, documents],
+  );
+
+  if (!isLocalFileDocument && collabLoading) {
+    return <DocumentEditorSkeleton />;
+  }
+
+  const sidebar = (
+    <CommentsSidebar
+      documentId={documentId}
+      threads={threads ?? []}
+      isLoading={commentsLoading}
+      pendingComment={pendingComment}
+      onPendingDone={() => setPendingComment(null)}
+      scrollContainerRef={scrollContainerRef}
+      activeThreadId={activeThreadId}
+      selectedThreadId={selectedThreadId}
+      onSelectedThreadChange={setSelectedThreadId}
+      onHoveredThreadChange={setHoveredThreadId}
+      currentUserEmail={session?.email}
+    />
+  );
+  const defaultIconKind = documentEditorDefaultIconKind(document);
+  const isDatabasePage = Boolean(document.database);
+  const defaultIcon =
+    defaultIconKind === "database" && !isDatabasePage ? (
+      <IconDatabase className="size-12" aria-hidden="true" />
+    ) : undefined;
+  const exportTitle = isInitializedRef.current ? localTitle : document.title;
+  const exportContent = isInitializedRef.current
+    ? localContent
+    : document.content;
+
+  return (
+    <BlockRegistryProvider
+      registry={contentBlockRegistry}
+      ctx={blockRenderContext}
+    >
+      <div
+        className="relative flex min-h-0 min-w-0 flex-1"
+        data-document-print-root
+        onPointerDownCapture={(event) => {
+          const target = event.target as HTMLElement | null;
+          if (
+            target?.closest("[data-comments-sidebar], [data-comment-thread]")
+          ) {
+            return;
+          }
+          clearCommentFocus();
+        }}
+      >
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <DocumentToolbar
+            documentId={documentId}
+            documentTitle={exportTitle}
+            documentContent={exportContent}
+            breadcrumbItems={toolbarBreadcrumbItems.map((item) =>
+              item.id === documentId ? { ...item, title: exportTitle } : item,
+            )}
+            documentUpdatedAt={document.updatedAt}
+            activeUsers={activeUsers}
+            agentPresent={agentPresent}
+            agentActive={agentActive}
+            currentUserEmail={session?.email}
+            canEdit={canEdit}
+            hideFromSearch={document.hideFromSearch}
+            source={document.source}
+          />
+
+          {!isLocalFileDocument ? (
+            <NotionConflictBanner documentId={documentId} canEdit={canEdit} />
+          ) : null}
+
+          <div
+            ref={scrollContainerRef}
+            className="flex-1 min-h-0 min-w-0 overflow-auto flex flex-col"
+            data-document-print-scroll
+          >
+            <div
+              className={cn(
+                "flex min-h-full w-full min-w-0",
+                showDesktopComments ? "justify-center" : "flex-col",
+              )}
+              data-document-scroll-content
+            >
+              <div
+                className={cn(
+                  "min-w-0",
+                  showDesktopComments ? "flex-1" : "w-full",
+                )}
+              >
+                <div
+                  className={documentEditorTitleRegionClassName(
+                    Boolean(document.database),
+                  )}
+                >
+                  <DatabaseMembershipBreadcrumb
+                    document={document}
+                    onOpenDatabase={(databaseDocumentId) =>
+                      navigate(`/page/${databaseDocumentId}`, {
+                        flushSync: true,
+                      })
+                    }
+                  />
+                  {document.icon || !isDatabasePage ? (
+                    <div className="mb-1">
+                      {canEdit ? (
+                        <EmojiPicker
+                          icon={document.icon}
+                          defaultIcon={defaultIcon}
+                          defaultIconLabel={
+                            defaultIconKind === "database" ? "database" : "page"
+                          }
+                          onSelect={(emoji) => {
+                            void (async () => {
+                              const saved = await persistDocumentUpdates({
+                                icon: emoji,
+                              });
+                              adoptConfirmedSaveWatermarks({
+                                saved,
+                                savedAt:
+                                  saved?.updatedAt ?? new Date().toISOString(),
+                                title: localTitleRef.current,
+                                content: localContentRef.current,
+                                updates: { icon: emoji },
+                                lastSavedTitleRef,
+                                lastSavedContentRef,
+                              });
+                            })().catch(handleBackgroundSaveError);
+                          }}
+                        />
+                      ) : document.icon ? (
+                        <div className="p-1 -ml-1 text-5xl leading-none">
+                          {document.icon}
+                        </div>
+                      ) : defaultIconKind === "database" && !isDatabasePage ? (
+                        <div className="-ml-1 flex size-14 items-center justify-center rounded-md text-muted-foreground">
+                          <IconDatabase
+                            className="size-12"
+                            aria-hidden="true"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <textarea
+                    ref={titleInputRef}
+                    rows={1}
+                    wrap="soft"
+                    value={localTitle}
+                    onChange={(e) =>
+                      handleTitleChange(normalizeTitleText(e.target.value))
+                    }
+                    onPaste={handleTitlePaste}
+                    onFocus={() => {
+                      titleFocusedRef.current = true;
+                    }}
+                    onBlur={() => {
+                      titleFocusedRef.current = false;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const pm = window.document.querySelector(
+                          ".ProseMirror",
+                        ) as HTMLElement | null;
+                        pm?.focus();
+                      }
+                    }}
+                    aria-label={t("editor.documentTitle")}
+                    placeholder={t("editor.title")}
+                    readOnly={!canEdit}
+                    style={{ fieldSizing: "content" } as any}
+                    className={cn(
+                      "block w-full resize-none overflow-hidden break-words border-none bg-transparent p-0 font-bold leading-tight text-foreground outline-none placeholder:text-muted-foreground/40",
+                      isDatabasePage ? "text-3xl" : "text-3xl md:text-4xl",
+                    )}
+                  />
+                  {document.databaseMembership && !isLocalFileDocument ? (
+                    <DocumentProperties
+                      documentId={documentId}
+                      canEdit={canEdit}
+                    />
+                  ) : null}
+                </div>
+                {document.database ? (
+                  <div className={documentEditorDatabaseRegionClassName()}>
+                    <DocumentDatabase document={document} canEdit={canEdit} />
+                  </div>
+                ) : null}
+
+                <div
+                  className="flex-1 w-full max-w-3xl mx-auto px-4 pb-16 cursor-text sm:px-8 md:px-16"
+                  onClick={(e) => {
+                    if (e.target === e.currentTarget) {
+                      const pm = e.currentTarget.querySelector(
+                        ".ProseMirror",
+                      ) as HTMLElement | null;
+                      pm?.focus();
+                    }
+                  }}
+                >
+                  {(() => {
+                    // The primary "Content" Blocks field IS the document body,
+                    // with the full collaborative editor. It renders chromeless
+                    // when it's the only Blocks field, or inside a
+                    // header/collapsible shell when the row has multiple Blocks
+                    // fields.
+                    const primaryEditor = (
+                      <VisualEditor
+                        key={documentId}
+                        documentId={documentId}
+                        content={
+                          isLocalFileDocument ? localContent : document.content
+                        }
+                        contentUpdatedAt={
+                          isLocalFileDocument
+                            ? (localContentUpdatedAt ?? document.updatedAt)
+                            : document.updatedAt
+                        }
+                        onChange={handleContentChange}
+                        onSaveContent={handleContentSaveNow}
+                        // Bind the shared Y.Doc/awareness for viewers too — the
+                        // editor is non-editable for them and VisualEditor blocks
+                        // any local Y.Doc mutation, so they get live edits +
+                        // cursors without ever writing. Excludes local-file docs.
+                        ydoc={collabEnabled ? ydoc : null}
+                        awareness={collabEnabled ? awareness : null}
+                        user={currentUser}
+                        editable={canEdit}
+                        localFileMode={isLocalFileDocument}
+                        localFilePath={
+                          isLocalFileDocument ? document.source?.path : null
+                        }
+                        onComment={
+                          canEdit && !isLocalFileDocument
+                            ? handleComment
+                            : undefined
+                        }
+                        commentThreads={threads ?? []}
+                        activeThreadId={activeThreadId}
+                        pendingHighlight={pendingComment?.range ?? null}
+                        onActivateThread={
+                          canEdit && !isLocalFileDocument
+                            ? setSelectedThreadId
+                            : undefined
+                        }
+                        onJoinTitle={joinFirstBodyBlockToTitle}
+                        notionPageLinks={notionPageLinks}
+                        onOpenNotionPageLink={handleOpenNotionPageLink}
+                        notionPageId={document.notionPageId}
+                      />
+                    );
+
+                    // Only database rows have Blocks fields. Standalone pages
+                    // and local-file documents keep the plain chromeless body.
+                    if (document.databaseMembership && !isLocalFileDocument) {
+                      return (
+                        <DocumentBlockFields
+                          documentId={documentId}
+                          canEdit={canEdit}
+                          primaryEditor={primaryEditor}
+                        />
+                      );
+                    }
+
+                    return primaryEditor;
+                  })()}
+                </div>
+              </div>
+
+              {showDesktopComments ? sidebar : null}
+            </div>
+          </div>
+        </div>
+
+        {showCommentsSheet ? (
+          <Sheet
+            open={hasComments}
+            onOpenChange={(open) => {
+              if (!open) setPendingComment(null);
+            }}
+          >
+            <SheetContent side="right" className="w-[85vw] max-w-sm p-0">
+              {sidebar}
+            </SheetContent>
+          </Sheet>
+        ) : null}
+      </div>
+    </BlockRegistryProvider>
+  );
+}

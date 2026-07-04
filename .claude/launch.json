@@ -1,0 +1,20 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "plan",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "DATABASE_URL=file:/private/tmp/claude-501/-Users-steve-Projects-builder-agent-native-framework/bdee078f-450e-4457-a910-cdd88dcbc0e1/scratchpad/plan-verify.sqlite",
+        "PORT=3100",
+        "pnpm",
+        "--dir",
+        "templates/plan",
+        "dev",
+        "--port",
+        "3100"
+      ],
+      "port": 3100
+    }
+  ]
+}

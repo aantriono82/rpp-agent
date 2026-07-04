@@ -1,0 +1,2339 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LLM_MISSING_CREDENTIALS_MESSAGE } from "./engine/credential-errors.js";
+import { EngineError } from "./engine/types.js";
+import type { AgentChatEvent } from "./types.js";
+
+vi.mock("./run-store.js", () => ({
+  insertRun: vi.fn(() => Promise.resolve()),
+  insertRunEvent: vi.fn(() => Promise.resolve()),
+  updateRunStatus: vi.fn(() => Promise.resolve()),
+  updateRunStatusIfRunning: vi.fn(() => Promise.resolve(true)),
+  getRunStatus: vi.fn(() => Promise.resolve("running")),
+  tryClaimRunSlot: vi.fn(() =>
+    Promise.resolve({ claimed: true, activeRunId: null }),
+  ),
+  markRunAborted: vi.fn(() => Promise.resolve()),
+  isRunAborted: vi.fn(() => Promise.resolve(false)),
+  getRunAbortState: vi.fn(() => Promise.resolve({ aborted: false })),
+  getRunEventsSince: vi.fn(() => Promise.resolve([])),
+  getRunById: vi.fn(() => Promise.resolve(null)),
+  getRunByThread: vi.fn(() => Promise.resolve(null)),
+  cleanupOldRuns: vi.fn(() => Promise.resolve()),
+  updateRunHeartbeat: vi.fn(() => Promise.resolve()),
+  bumpRunProgress: vi.fn(() => Promise.resolve()),
+  reapIfStale: vi.fn(() => Promise.resolve(null)),
+  reapUnclaimedBackgroundRun: vi.fn(() => Promise.resolve(false)),
+  reconcileTerminalRunFromEvents: vi.fn(() => Promise.resolve(false)),
+  ensureTerminalRunEvent: vi.fn(() => Promise.resolve()),
+  setRunError: vi.fn(() => Promise.resolve()),
+  setRunTerminalReason: vi.fn(() => Promise.resolve()),
+  STALE_RUN_ERROR_EVENT: {
+    type: "error",
+    error:
+      "The agent stopped before it could finish. It may have hit a server timeout or the worker may have been interrupted.",
+    errorCode: "stale_run",
+    recoverable: true,
+    details:
+      "The run heartbeat stopped while the run was still marked running. Partial output and tool calls were preserved when available.",
+  },
+}));
+
+import { registerErrorCaptureProvider } from "../server/capture-error.js";
+import { isInBackgroundFunctionRuntime } from "./durable-background.js";
+import {
+  abortRun,
+  BACKGROUND_SOFT_TIMEOUT_CEILING_MS,
+  DEFAULT_BACKGROUND_NO_PROGRESS_TIMEOUT_MS,
+  DEFAULT_BACKGROUND_RUN_SOFT_TIMEOUT_MS,
+  DEFAULT_COMPLETED_RUN_RETENTION_MS,
+  DEFAULT_ERRORED_RUN_RETENTION_MS,
+  DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+  HOSTED_SOFT_TIMEOUT_CEILING_MS,
+  RUN_NO_PROGRESS_HARD_TIMEOUT_MS,
+  getActiveRunForThreadAsync,
+  resolveCompletedRunRetentionMs,
+  resolveErroredRunRetentionMs,
+  resolveRunSoftTimeoutMs,
+  resolveSqlSubscriptionPollMs,
+  startRun,
+  subscribeToRun,
+  SQL_SUBSCRIPTION_ACTIVE_POLL_MS,
+  SQL_SUBSCRIPTION_IDLE_POLL_MS,
+  TERMINAL_RUN_RECONNECT_WINDOW_MS,
+} from "./run-manager.js";
+import {
+  getRunAbortState,
+  getRunStatus,
+  insertRun,
+  insertRunEvent,
+  getRunById,
+  getRunByThread,
+  getRunEventsSince,
+  markRunAborted,
+  updateRunStatus,
+  updateRunStatusIfRunning,
+  ensureTerminalRunEvent,
+  cleanupOldRuns,
+  bumpRunProgress,
+  setRunError,
+  setRunTerminalReason,
+  reapIfStale,
+  reapUnclaimedBackgroundRun,
+  reconcileTerminalRunFromEvents,
+} from "./run-store.js";
+
+const originalTimeoutEnv = process.env.AGENT_RUN_SOFT_TIMEOUT_MS;
+const originalRetentionEnv = process.env.AGENT_RUN_RETENTION_MS;
+const originalErroredRetentionEnv = process.env.AGENT_ERRORED_RUN_RETENTION_MS;
+const originalNetlify = process.env.NETLIFY;
+const originalNetlifyLocal = process.env.NETLIFY_LOCAL;
+const originalCfPages = process.env.CF_PAGES;
+const originalVercel = process.env.VERCEL;
+const originalVercelEnv = process.env.VERCEL_ENV;
+const originalRender = process.env.RENDER;
+const originalFlyAppName = process.env.FLY_APP_NAME;
+const originalKService = process.env.K_SERVICE;
+const originalAwsLambdaFunctionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
+
+function clearHostedEnvForTest() {
+  delete process.env.AGENT_RUN_SOFT_TIMEOUT_MS;
+  delete process.env.AGENT_RUN_RETENTION_MS;
+  delete process.env.AGENT_ERRORED_RUN_RETENTION_MS;
+  delete process.env.NETLIFY;
+  delete process.env.NETLIFY_LOCAL;
+  delete process.env.CF_PAGES;
+  delete process.env.VERCEL;
+  delete process.env.VERCEL_ENV;
+  delete process.env.RENDER;
+  delete process.env.FLY_APP_NAME;
+  delete process.env.K_SERVICE;
+  delete process.env.AWS_LAMBDA_FUNCTION_NAME;
+}
+
+function restoreHostedEnvAfterTest() {
+  if (originalTimeoutEnv === undefined)
+    delete process.env.AGENT_RUN_SOFT_TIMEOUT_MS;
+  else process.env.AGENT_RUN_SOFT_TIMEOUT_MS = originalTimeoutEnv;
+  if (originalRetentionEnv === undefined)
+    delete process.env.AGENT_RUN_RETENTION_MS;
+  else process.env.AGENT_RUN_RETENTION_MS = originalRetentionEnv;
+  if (originalErroredRetentionEnv === undefined)
+    delete process.env.AGENT_ERRORED_RUN_RETENTION_MS;
+  else process.env.AGENT_ERRORED_RUN_RETENTION_MS = originalErroredRetentionEnv;
+  if (originalNetlify === undefined) delete process.env.NETLIFY;
+  else process.env.NETLIFY = originalNetlify;
+  if (originalNetlifyLocal === undefined) delete process.env.NETLIFY_LOCAL;
+  else process.env.NETLIFY_LOCAL = originalNetlifyLocal;
+  if (originalCfPages === undefined) delete process.env.CF_PAGES;
+  else process.env.CF_PAGES = originalCfPages;
+  if (originalVercel === undefined) delete process.env.VERCEL;
+  else process.env.VERCEL = originalVercel;
+  if (originalVercelEnv === undefined) delete process.env.VERCEL_ENV;
+  else process.env.VERCEL_ENV = originalVercelEnv;
+  if (originalRender === undefined) delete process.env.RENDER;
+  else process.env.RENDER = originalRender;
+  if (originalFlyAppName === undefined) delete process.env.FLY_APP_NAME;
+  else process.env.FLY_APP_NAME = originalFlyAppName;
+  if (originalKService === undefined) delete process.env.K_SERVICE;
+  else process.env.K_SERVICE = originalKService;
+  if (originalAwsLambdaFunctionName === undefined)
+    delete process.env.AWS_LAMBDA_FUNCTION_NAME;
+  else process.env.AWS_LAMBDA_FUNCTION_NAME = originalAwsLambdaFunctionName;
+}
+
+describe("run manager soft timeout", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    clearHostedEnvForTest();
+    vi.mocked(getRunAbortState).mockResolvedValue({ aborted: false });
+    vi.mocked(getRunStatus).mockResolvedValue("running");
+    vi.mocked(getRunById).mockResolvedValue(null);
+    vi.mocked(getRunEventsSince).mockResolvedValue([]);
+    vi.mocked(insertRun).mockResolvedValue(undefined);
+    vi.mocked(insertRunEvent).mockResolvedValue(undefined);
+    vi.mocked(markRunAborted).mockClear();
+    vi.mocked(insertRunEvent).mockClear();
+    vi.mocked(updateRunStatus).mockClear();
+    vi.mocked(updateRunStatusIfRunning).mockReset();
+    vi.mocked(updateRunStatusIfRunning).mockResolvedValue(true);
+    vi.mocked(cleanupOldRuns).mockClear();
+    vi.mocked(bumpRunProgress).mockClear();
+    vi.mocked(setRunError).mockClear();
+    vi.mocked(setRunTerminalReason).mockClear();
+    vi.mocked(reapUnclaimedBackgroundRun).mockReset();
+    vi.mocked(reapUnclaimedBackgroundRun).mockResolvedValue(false);
+    vi.mocked(reapIfStale).mockReset();
+    vi.mocked(reapIfStale).mockResolvedValue(null as any);
+    vi.mocked(reconcileTerminalRunFromEvents).mockReset();
+    vi.mocked(reconcileTerminalRunFromEvents).mockResolvedValue(false);
+  });
+
+  afterEach(() => {
+    restoreHostedEnvAfterTest();
+    vi.useRealTimers();
+  });
+
+  it("uses the active SQL subscription cadence only inside the active polling window", () => {
+    expect(resolveSqlSubscriptionPollMs(1_000, 1_001)).toBe(
+      SQL_SUBSCRIPTION_ACTIVE_POLL_MS,
+    );
+    expect(resolveSqlSubscriptionPollMs(1_000, 1_000)).toBe(
+      SQL_SUBSCRIPTION_IDLE_POLL_MS,
+    );
+    expect(resolveSqlSubscriptionPollMs(1_000, 999)).toBe(
+      SQL_SUBSCRIPTION_IDLE_POLL_MS,
+    );
+  });
+
+  it("emits an internal continuation signal and aborts the run chunk", async () => {
+    const events: AgentChatEvent[] = [];
+    let aborted = false;
+    let abortReason: unknown;
+
+    const run = startRun(
+      "run-soft-timeout",
+      "thread-soft-timeout",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            abortReason = signal.reason;
+            resolve();
+          });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 10 },
+    );
+    run.subscribers.add((event) => events.push(event.event));
+
+    await vi.advanceTimersByTimeAsync(11);
+
+    expect(aborted).toBe(true);
+    expect(abortReason).toBe("run_timeout");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "auto_continue",
+        reason: "run_timeout",
+      }),
+    );
+    expect(run.status).toBe("completed");
+    await vi.waitFor(() =>
+      expect(setRunTerminalReason).toHaveBeenCalledWith(
+        "run-soft-timeout",
+        "run_timeout",
+      ),
+    );
+  });
+
+  it("persists the terminal auto_continue with a unique seq when the run emits events after the soft timeout", async () => {
+    // Regression: the soft-timeout terminal event (auto_continue) is stashed
+    // with the seq captured at `send()` time. If the runFn streams MORE events
+    // before it actually stops on the abort signal, those events reuse that
+    // seq and get persisted first. If the terminal event were emitted with its
+    // stale captured seq, insertRunEvent's `ON CONFLICT (run_id, seq) DO
+    // NOTHING` would silently drop it and the client would lose the
+    // continuation signal. The terminal event must always land in SQL with a
+    // unique seq.
+    const persisted: Array<{ seq: number; type: string }> = [];
+    vi.mocked(insertRunEvent).mockImplementation(
+      async (_runId, seq, eventData) => {
+        persisted.push({ seq, type: JSON.parse(eventData).type });
+      },
+    );
+
+    const run = startRun(
+      "run-soft-timeout-late-events",
+      "thread-soft-timeout-late-events",
+      async (send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            // Simulate the runFn streaming a couple more chunks before it
+            // actually unwinds on the abort signal — these get pushed and
+            // would reuse the auto_continue's stashed seq.
+            send({ type: "text", text: "late chunk 1" });
+            send({ type: "text", text: "late chunk 2" });
+            resolve();
+          });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 10 },
+    );
+    run.subscribers.add(() => {});
+
+    await vi.advanceTimersByTimeAsync(11);
+    await vi.waitFor(() =>
+      expect(persisted.some((e) => e.type === "auto_continue")).toBe(true),
+    );
+
+    // The terminal auto_continue must be persisted exactly once...
+    const terminalPersists = persisted.filter(
+      (e) => e.type === "auto_continue",
+    );
+    expect(terminalPersists).toHaveLength(1);
+    // ...and with a seq that doesn't collide with any other persisted event.
+    const terminalSeq = terminalPersists[0].seq;
+    const collisions = persisted.filter(
+      (e) => e.seq === terminalSeq && e.type !== "auto_continue",
+    );
+    expect(collisions).toHaveLength(0);
+    // All persisted seqs must be unique (no ON CONFLICT drops).
+    const allSeqs = persisted.map((e) => e.seq);
+    expect(new Set(allSeqs).size).toBe(allSeqs.length);
+    expect(run.status).toBe("completed");
+  });
+
+  it("prefers an explicit soft timeout over the environment default", () => {
+    process.env.AGENT_RUN_SOFT_TIMEOUT_MS = "25000";
+
+    expect(resolveRunSoftTimeoutMs(5000)).toBe(5000);
+  });
+
+  it("disables the default soft timeout in local runtimes", () => {
+    expect(resolveRunSoftTimeoutMs()).toBe(0);
+  });
+
+  it("does not use a hosted default unless the caller opts in", () => {
+    process.env.NETLIFY = "true";
+
+    expect(resolveRunSoftTimeoutMs()).toBe(0);
+  });
+
+  it("uses a hosted default for callers that opt in", () => {
+    process.env.NETLIFY = "true";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("detects truthy Netlify runtime values beyond the literal string true", () => {
+    process.env.NETLIFY = "1";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("uses a hosted default inside Netlify's Lambda runtime", () => {
+    process.env.AWS_LAMBDA_FUNCTION_NAME = "analytics-agent-chat";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("treats Netlify local as a local runtime", () => {
+    process.env.NETLIFY = "true";
+    process.env.NETLIFY_LOCAL = "true";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      0,
+    );
+  });
+
+  it("allows the environment to disable hosted soft timeouts", () => {
+    process.env.NETLIFY = "true";
+    process.env.AGENT_RUN_SOFT_TIMEOUT_MS = "0";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      0,
+    );
+  });
+
+  it("clamps hosted soft timeout overrides under the gateway hard wall", () => {
+    process.env.NETLIFY = "true";
+
+    expect(resolveRunSoftTimeoutMs(240_000)).toBe(
+      HOSTED_SOFT_TIMEOUT_CEILING_MS,
+    );
+  });
+
+  it("clamps hosted soft timeout env values under the gateway hard wall", () => {
+    process.env.NETLIFY = "true";
+    process.env.AGENT_RUN_SOFT_TIMEOUT_MS = "240000";
+
+    expect(resolveRunSoftTimeoutMs(undefined, { useHostedDefault: true })).toBe(
+      HOSTED_SOFT_TIMEOUT_CEILING_MS,
+    );
+  });
+
+  // ── Durable background soft-timeout (opt-in `backgroundFunction`) ─────────
+  // The foreground/interactive path is unchanged (40s clamp); only an explicit
+  // background-function invocation lifts the ceiling to the host-natural budget.
+
+  it("FOREGROUND hosted run still clamps to the 40s interactive ceiling (guardrail)", () => {
+    process.env.NETLIFY = "true";
+    // No backgroundFunction flag — this is the normal interactive path.
+    expect(resolveRunSoftTimeoutMs(240_000)).toBe(
+      HOSTED_SOFT_TIMEOUT_CEILING_MS,
+    );
+    expect(HOSTED_SOFT_TIMEOUT_CEILING_MS).toBe(40_000);
+  });
+
+  it("BACKGROUND hosted run uses the host-natural ~13min budget by default", () => {
+    process.env.NETLIFY = "true";
+    expect(
+      resolveRunSoftTimeoutMs(undefined, { backgroundFunction: true }),
+    ).toBe(DEFAULT_BACKGROUND_RUN_SOFT_TIMEOUT_MS);
+    // Sanity: that default is well above the 40s interactive clamp.
+    expect(DEFAULT_BACKGROUND_RUN_SOFT_TIMEOUT_MS).toBe(
+      BACKGROUND_SOFT_TIMEOUT_CEILING_MS,
+    );
+    expect(BACKGROUND_SOFT_TIMEOUT_CEILING_MS).toBeGreaterThan(
+      HOSTED_SOFT_TIMEOUT_CEILING_MS,
+    );
+  });
+
+  it("BACKGROUND hosted run clamps to the 13min ceiling, NOT the 40s one", () => {
+    process.env.NETLIFY = "true";
+    // An override that exceeds the background ceiling clamps down to ~13min,
+    // but is NOT pulled down to the foreground 40s clamp.
+    const resolved = resolveRunSoftTimeoutMs(60 * 60_000, {
+      backgroundFunction: true,
+    });
+    expect(resolved).toBe(BACKGROUND_SOFT_TIMEOUT_CEILING_MS);
+    expect(resolved).toBeGreaterThan(HOSTED_SOFT_TIMEOUT_CEILING_MS);
+  });
+
+  it("BACKGROUND override below the ceiling is honored as-is on hosted", () => {
+    process.env.NETLIFY = "true";
+    // A short serverless host that DOES have a wall keeps its small budget and
+    // would chain — the background ceiling is a max, not a floor.
+    expect(
+      resolveRunSoftTimeoutMs(5 * 60_000, { backgroundFunction: true }),
+    ).toBe(5 * 60_000);
+  });
+
+  it("BACKGROUND on a non-hosted (long-lived) runtime is effectively unbounded (0)", () => {
+    // Local / self-hosted Node: one chunk, no host wall, no framework timeout.
+    expect(
+      resolveRunSoftTimeoutMs(undefined, { backgroundFunction: true }),
+    ).toBe(0);
+  });
+
+  // ── Regression: soft-timeout MUST match the REAL function budget ──────────
+  // The 60s-wall overshoot bug came from selecting `backgroundFunction: true`
+  // whenever the run was a `_process-run` worker, regardless of whether it was
+  // actually inside a real `-background` (15-min) function. These tests pin the
+  // exact composition production-agent.ts uses:
+  //   backgroundFunction = isBackgroundWorker && isInBackgroundFunctionRuntime()
+  // so a worker that landed on the ~60s synchronous function keeps the 40s
+  // clamp and checkpoints cleanly instead of looping at the 60s hard wall.
+  function resolveForWorker(opts: {
+    isBackgroundWorker: boolean;
+    overrideMs?: number;
+  }): number {
+    const runsInBackgroundFunction =
+      opts.isBackgroundWorker && isInBackgroundFunctionRuntime();
+    return resolveRunSoftTimeoutMs(opts.overrideMs, {
+      useHostedDefault: true,
+      backgroundFunction: runsInBackgroundFunction,
+    });
+  }
+
+  it("FOREGROUND POST (not a worker) uses the 40s hosted default regardless of function name", () => {
+    process.env.NETLIFY = "true";
+    process.env.AWS_LAMBDA_FUNCTION_NAME = "server";
+    expect(resolveForWorker({ isBackgroundWorker: false })).toBe(
+      DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("INLINE FALLBACK (foreground ~60s fn, not a worker) uses the 40s default", () => {
+    // The graceful inline fallback runs in the foreground ~60s function. Even
+    // though durable is active, it is NOT a background worker → must stay 40s.
+    process.env.NETLIFY = "true";
+    process.env.AWS_LAMBDA_FUNCTION_NAME = "server";
+    expect(
+      resolveForWorker({ isBackgroundWorker: false, overrideMs: 240_000 }),
+    ).toBe(HOSTED_SOFT_TIMEOUT_CEILING_MS);
+  });
+
+  it("WORKER on the regular ~60s function (name does NOT end in -background) keeps the 40s clamp (the bug)", () => {
+    // This is the exact overshoot scenario: the `_process-run` worker re-entered
+    // but the `-background` function was never emitted, so it landed on the
+    // synchronous `server` function. It MUST checkpoint at 40s, not 13min.
+    process.env.NETLIFY = "true";
+    process.env.AWS_LAMBDA_FUNCTION_NAME = "server";
+    expect(isInBackgroundFunctionRuntime()).toBe(false);
+    expect(resolveForWorker({ isBackgroundWorker: true })).toBe(
+      DEFAULT_HOSTED_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("WORKER inside a real -background function gets the ~13min budget", () => {
+    process.env.NETLIFY = "true";
+    process.env.AWS_LAMBDA_FUNCTION_NAME = "server-agent-background";
+    expect(isInBackgroundFunctionRuntime()).toBe(true);
+    expect(resolveForWorker({ isBackgroundWorker: true })).toBe(
+      DEFAULT_BACKGROUND_RUN_SOFT_TIMEOUT_MS,
+    );
+  });
+
+  it("keeps persisted run events for a day by default", () => {
+    expect(resolveCompletedRunRetentionMs()).toBe(
+      DEFAULT_COMPLETED_RUN_RETENTION_MS,
+    );
+  });
+
+  it("allows run event retention to be configured by environment", () => {
+    process.env.AGENT_RUN_RETENTION_MS = "60000";
+
+    expect(resolveCompletedRunRetentionMs()).toBe(60000);
+  });
+
+  it("keeps errored run events for seven days by default", () => {
+    expect(resolveErroredRunRetentionMs()).toBe(
+      DEFAULT_ERRORED_RUN_RETENTION_MS,
+    );
+  });
+
+  it("allows errored run event retention to be configured by environment", () => {
+    process.env.AGENT_ERRORED_RUN_RETENTION_MS = "120000";
+
+    expect(resolveErroredRunRetentionMs()).toBe(120000);
+  });
+
+  it("prunes completed and errored run events with separate retention windows", async () => {
+    process.env.AGENT_RUN_RETENTION_MS = "60000";
+    process.env.AGENT_ERRORED_RUN_RETENTION_MS = "120000";
+
+    startRun(
+      "run-retention-cleanup",
+      "thread-retention-cleanup",
+      async () => {},
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.waitFor(() => {
+      expect(cleanupOldRuns).toHaveBeenCalledWith(60000, 120000);
+    });
+  });
+
+  it("persists the logical turn id for continuation runs", async () => {
+    startRun(
+      "run-continuation-chunk",
+      "thread-continuation-chunk",
+      async () => {},
+      undefined,
+      { softTimeoutMs: 0, turnId: "turn-original" },
+    );
+
+    await vi.waitFor(() => {
+      expect(insertRun).toHaveBeenCalledWith(
+        "run-continuation-chunk",
+        "thread-continuation-chunk",
+        "turn-original",
+      );
+    });
+  });
+
+  it("persists terminal error events before marking errored runs complete", async () => {
+    let releaseTerminalEvent!: () => void;
+    const terminalEventPersisted = new Promise<void>((resolve) => {
+      releaseTerminalEvent = resolve;
+    });
+    vi.mocked(insertRunEvent).mockImplementation(
+      async (_runId, _seq, eventData) => {
+        const event = JSON.parse(eventData);
+        if (event.type === "error") {
+          await terminalEventPersisted;
+        }
+      },
+    );
+
+    startRun(
+      "run-terminal-event-order",
+      "thread-terminal-event-order",
+      async () => {
+        throw new Error("boom");
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.waitFor(() => {
+      expect(insertRunEvent).toHaveBeenCalledWith(
+        "run-terminal-event-order",
+        0,
+        expect.stringContaining('"type":"error"'),
+      );
+    });
+    expect(updateRunStatusIfRunning).not.toHaveBeenCalled();
+
+    releaseTerminalEvent();
+
+    await vi.waitFor(() => {
+      expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+        "run-terminal-event-order",
+        "errored",
+      );
+    });
+  });
+
+  it("records terminal error diagnostics for errored runs", async () => {
+    startRun(
+      "run-error-diagnostics",
+      "thread-error-diagnostics",
+      async () => {
+        throw new Error("boom");
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.waitFor(() => {
+      expect(setRunError).toHaveBeenCalledWith(
+        "run-error-diagnostics",
+        "unknown",
+        "boom",
+      );
+    });
+  });
+
+  it("maps exhausted provider 429s to a terminal rate-limit error code", async () => {
+    const events: AgentChatEvent[] = [];
+
+    const run = startRun(
+      "run-provider-rate-limit",
+      "thread-provider-rate-limit",
+      async () => {
+        throw new EngineError("429 status code (no body)", {
+          statusCode: 429,
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add((event) => events.push(event.event));
+
+    await vi.waitFor(() => {
+      expect(events).toContainEqual({
+        type: "error",
+        error: "429 status code (no body)",
+        errorCode: "provider_rate_limited",
+        details: "429 status code (no body)",
+      });
+    });
+  });
+
+  it("retires explicitly aborted in-memory runs while preserving completion callbacks", async () => {
+    const onComplete = vi.fn();
+    const terminalEvents: AgentChatEvent[] = [];
+    const run = startRun(
+      "run-explicit-abort",
+      "thread-explicit-abort",
+      async (send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        send({ type: "text", text: "late event after abort" });
+      },
+      onComplete,
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add((event) => terminalEvents.push(event.event));
+
+    expect(abortRun("run-explicit-abort")).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(run.status).toBe("aborted");
+    expect(run.events).toHaveLength(0);
+    expect(run.subscribers.size).toBe(0);
+    expect(terminalEvents).toContainEqual({ type: "done" });
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    expect(markRunAborted).toHaveBeenCalledWith("run-explicit-abort", "user");
+  });
+
+  it("skips completion callbacks for no-progress recovery aborts", async () => {
+    const onComplete = vi.fn();
+    const run = startRun(
+      "run-no-progress-abort",
+      "thread-no-progress-abort",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      onComplete,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(abortRun("run-no-progress-abort", "no_progress")).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(run.status).toBe("aborted");
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(markRunAborted).toHaveBeenCalledWith(
+      "run-no-progress-abort",
+      "no_progress",
+    );
+  });
+
+  it("observes cross-isolate SQL aborts even when the run is idle", async () => {
+    vi.mocked(getRunAbortState).mockResolvedValue({
+      aborted: true,
+      reason: "no_progress",
+    });
+    let abortReason: unknown;
+
+    const run = startRun(
+      "run-sql-abort",
+      "thread-sql-abort",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              abortReason = signal.reason;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.advanceTimersByTimeAsync(1501);
+
+    expect(abortReason).toBe("no_progress");
+    expect(run.abortReason).toBe("no_progress");
+  });
+
+  it("does not bump durable progress for keepalives or anonymous zero-byte action preparation", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-empty-prep-progress",
+      "thread-empty-prep-progress",
+      async (send, signal) => {
+        send({ type: "stream_keepalive" });
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+        });
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 0,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).not.toHaveBeenCalled();
+
+    expect(abortRun("run-empty-prep-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("bumps durable progress for the first identified zero-byte action preparation", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-identified-empty-prep-progress",
+      "thread-identified-empty-prep-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 0,
+        });
+        vi.setSystemTime(12_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 0,
+        });
+        vi.setSystemTime(14_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-b",
+          progressBytes: 0,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(1);
+    expect(bumpRunProgress).toHaveBeenCalledWith(
+      "run-identified-empty-prep-progress",
+    );
+
+    expect(abortRun("run-identified-empty-prep-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("does not bump durable progress for clear events or lower-byte restarts", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-clear-not-progress",
+      "thread-clear-not-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 64,
+        });
+        vi.setSystemTime(12_000);
+        send({ type: "clear" });
+        vi.setSystemTime(14_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-b",
+          progressBytes: 0,
+        });
+        vi.setSystemTime(16_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-b",
+          progressBytes: 32,
+        });
+        vi.setSystemTime(18_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-c",
+          progressBytes: 64,
+        });
+        vi.setSystemTime(20_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-c",
+          progressBytes: 96,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(2);
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      1,
+      "run-clear-not-progress",
+    );
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      2,
+      "run-clear-not-progress",
+    );
+
+    expect(abortRun("run-clear-not-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("applies clear restart high-water to no-id preparation progress", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-clear-no-id-progress",
+      "thread-clear-no-id-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 64,
+        });
+        vi.setSystemTime(12_000);
+        send({ type: "clear" });
+        vi.setSystemTime(14_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 32,
+        });
+        vi.setSystemTime(16_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 96,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(2);
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      1,
+      "run-clear-no-id-progress",
+    );
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      2,
+      "run-clear-no-id-progress",
+    );
+
+    expect(abortRun("run-clear-no-id-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("bumps durable progress only when action-preparation bytes increase", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-streaming-prep-progress",
+      "thread-streaming-prep-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 0,
+        });
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 64,
+        });
+        vi.setSystemTime(12_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 64,
+        });
+        vi.setSystemTime(14_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 96,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(2);
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      1,
+      "run-streaming-prep-progress",
+    );
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      2,
+      "run-streaming-prep-progress",
+    );
+
+    expect(abortRun("run-streaming-prep-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("keys durable action-preparation progress by activity id", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-parallel-prep-progress",
+      "thread-parallel-prep-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-a",
+          progressBytes: 128,
+        });
+        vi.setSystemTime(12_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          id: "call-b",
+          progressBytes: 64,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(2);
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      1,
+      "run-parallel-prep-progress",
+    );
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      2,
+      "run-parallel-prep-progress",
+    );
+
+    expect(abortRun("run-parallel-prep-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("treats no-id positive preparation bytes as durable progress", async () => {
+    vi.setSystemTime(10_000);
+
+    const run = startRun(
+      "run-no-id-prep-progress",
+      "thread-no-id-prep-progress",
+      async (send, signal) => {
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 128,
+        });
+        vi.setSystemTime(12_000);
+        send({
+          type: "activity",
+          label: "Preparing edit-design action",
+          tool: "edit-design",
+          progressBytes: 64,
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    expect(bumpRunProgress).toHaveBeenCalledTimes(2);
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      1,
+      "run-no-id-prep-progress",
+    );
+    expect(bumpRunProgress).toHaveBeenNthCalledWith(
+      2,
+      "run-no-id-prep-progress",
+    );
+
+    expect(abortRun("run-no-id-prep-progress")).toBe(true);
+    await vi.waitFor(() => expect(run.status).toBe("aborted"));
+  });
+
+  it("waits for the SQL run row insert before writing terminal status", async () => {
+    let resolveInsert!: () => void;
+    const insertPromise = new Promise<void>((resolve) => {
+      resolveInsert = resolve;
+    });
+    vi.mocked(insertRun).mockReturnValueOnce(insertPromise);
+
+    const run = startRun(
+      "run-insert-race",
+      "thread-insert-race",
+      async (send) => {
+        send({ type: "text", text: "fast answer" });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(run.status).toBe("completed");
+    expect(updateRunStatusIfRunning).not.toHaveBeenCalledWith(
+      "run-insert-race",
+      "completed",
+    );
+
+    resolveInsert();
+
+    await vi.waitFor(() =>
+      expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+        "run-insert-race",
+        "completed",
+      ),
+    );
+  });
+
+  it("reconciles from the terminal event when the final status write misses", async () => {
+    vi.mocked(updateRunStatusIfRunning).mockRejectedValueOnce(
+      new Error("transient status write failure"),
+    );
+    vi.mocked(reconcileTerminalRunFromEvents).mockResolvedValueOnce(true);
+
+    const run = startRun(
+      "run-terminal-reconcile-fallback",
+      "thread-terminal-reconcile-fallback",
+      async (send) => {
+        send({ type: "text", text: "fast answer" });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.waitFor(() => expect(run.status).toBe("completed"));
+    await vi.waitFor(() =>
+      expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+        "run-terminal-reconcile-fallback",
+        "completed",
+      ),
+    );
+    expect(reconcileTerminalRunFromEvents).toHaveBeenCalledWith(
+      "run-terminal-reconcile-fallback",
+    );
+  });
+
+  it("captures initial run-row persistence failures with the run id", async () => {
+    const provider = vi.fn(() => "evt_run_insert");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-insert-persistence-test",
+      provider,
+    );
+    const err = new Error("insert failed");
+    vi.mocked(insertRun).mockRejectedValueOnce(err);
+
+    try {
+      startRun(
+        "run-insert-missing",
+        "thread-insert-missing",
+        async () => {},
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+
+      await vi.waitFor(() =>
+        expect(provider).toHaveBeenCalledWith(
+          err,
+          expect.objectContaining({
+            route: "/_agent-native/agent-chat",
+            tags: expect.objectContaining({
+              source: "agent-run-manager",
+              phase: "insert-run",
+            }),
+            extra: expect.objectContaining({
+              runId: "run-insert-missing",
+              threadId: "thread-insert-missing",
+            }),
+          }),
+        ),
+      );
+    } finally {
+      unregister();
+    }
+  });
+
+  it("captures run-event persistence failures with the sequence and event type", async () => {
+    const provider = vi.fn(() => "evt_run_event");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-event-persistence-test",
+      provider,
+    );
+    const err = new Error("event insert failed");
+    vi.mocked(insertRunEvent).mockRejectedValueOnce(err);
+
+    try {
+      startRun(
+        "run-event-missing",
+        "thread-event-missing",
+        async (send) => {
+          send({ type: "text", text: "hello" });
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+
+      await vi.waitFor(() =>
+        expect(provider).toHaveBeenCalledWith(
+          err,
+          expect.objectContaining({
+            route: "/_agent-native/agent-chat",
+            tags: expect.objectContaining({
+              source: "agent-run-manager",
+              phase: "insert-event",
+            }),
+            extra: expect.objectContaining({
+              runId: "run-event-missing",
+              threadId: "thread-event-missing",
+              seq: 0,
+              eventType: "text",
+            }),
+          }),
+        ),
+      );
+    } finally {
+      unregister();
+    }
+  });
+
+  it("captures background run errors through the generic capture registry", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-test",
+      provider,
+    );
+    const err = new Error("llm stream failed");
+    const events: AgentChatEvent[] = [];
+
+    const run = startRun(
+      "run-capture-error",
+      "thread-capture-error",
+      async () => {
+        throw err;
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add((event) => events.push(event.event));
+
+    await vi.waitFor(() =>
+      expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+        "run-capture-error",
+        "errored",
+      ),
+    );
+    unregister();
+
+    expect(provider).toHaveBeenCalledWith(
+      err,
+      expect.objectContaining({
+        route: "/_agent-native/agent-chat",
+        tags: expect.objectContaining({
+          source: "agent-run-manager",
+          phase: "run",
+          runStatus: "errored",
+        }),
+        extra: expect.objectContaining({
+          runId: "run-capture-error",
+          threadId: "thread-capture-error",
+        }),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        error: "llm stream failed",
+      }),
+    );
+  });
+
+  it("does not capture expected quota or rate-limit terminal run errors", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-expected-errors-test",
+      provider,
+    );
+    const events: AgentChatEvent[] = [];
+
+    try {
+      const run = startRun(
+        "run-credits-limit",
+        "thread-credits-limit",
+        async () => {
+          throw new EngineError(
+            "You've reached the daily AI credits limit for your current plan.",
+            {
+              errorCode: "credits-limit-daily",
+              upgradeUrl: "https://builder.io/account/billing",
+            },
+          );
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      await vi.waitFor(() =>
+        expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+          "run-credits-limit",
+          "errored",
+        ),
+      );
+    } finally {
+      unregister();
+    }
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      type: "error",
+      error: "You've reached the daily AI credits limit for your current plan.",
+      errorCode: "credits-limit-daily",
+      upgradeUrl: "https://builder.io/account/billing",
+    });
+  });
+
+  it("does not capture exhausted provider 429s while preserving the terminal event", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-provider-rate-limit-test",
+      provider,
+    );
+    const events: AgentChatEvent[] = [];
+
+    try {
+      const run = startRun(
+        "run-provider-429-no-capture",
+        "thread-provider-429-no-capture",
+        async () => {
+          throw new EngineError("429 status code (no body)", {
+            statusCode: 429,
+          });
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      await vi.waitFor(() =>
+        expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+          "run-provider-429-no-capture",
+          "errored",
+        ),
+      );
+    } finally {
+      unregister();
+    }
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      type: "error",
+      error: "429 status code (no body)",
+      errorCode: "provider_rate_limited",
+      details: "429 status code (no body)",
+    });
+  });
+
+  it("does not capture missing LLM provider errors while preserving the terminal event", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-missing-provider-test",
+      provider,
+    );
+    const events: AgentChatEvent[] = [];
+
+    try {
+      const run = startRun(
+        "run-missing-provider-no-capture",
+        "thread-missing-provider-no-capture",
+        async () => {
+          throw new EngineError(LLM_MISSING_CREDENTIALS_MESSAGE);
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      await vi.waitFor(() =>
+        expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+          "run-missing-provider-no-capture",
+          "errored",
+        ),
+      );
+    } finally {
+      unregister();
+    }
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      type: "error",
+      error: LLM_MISSING_CREDENTIALS_MESSAGE,
+    });
+  });
+
+  it("does not capture provider auth failures while preserving the terminal event", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-provider-auth-test",
+      provider,
+    );
+    const events: AgentChatEvent[] = [];
+
+    try {
+      const run = startRun(
+        "run-provider-auth-no-capture",
+        "thread-provider-auth-no-capture",
+        async () => {
+          throw new EngineError("401 status code (no body)");
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      await vi.waitFor(() =>
+        expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+          "run-provider-auth-no-capture",
+          "errored",
+        ),
+      );
+    } finally {
+      unregister();
+    }
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      type: "error",
+      error: "401 status code (no body)",
+    });
+  });
+
+  it("does not capture provider connection failures while preserving the terminal event", async () => {
+    const provider = vi.fn(() => "evt_run");
+    const unregister = registerErrorCaptureProvider(
+      "run-manager-provider-connection-test",
+      provider,
+    );
+    const events: AgentChatEvent[] = [];
+
+    try {
+      const run = startRun(
+        "run-provider-connection-no-capture",
+        "thread-provider-connection-no-capture",
+        async () => {
+          throw new EngineError("Connection error.");
+        },
+        undefined,
+        { softTimeoutMs: 0 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      await vi.waitFor(() =>
+        expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+          "run-provider-connection-no-capture",
+          "errored",
+        ),
+      );
+    } finally {
+      unregister();
+    }
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(events).toContainEqual({
+      type: "error",
+      error: "Connection error.",
+    });
+  });
+
+  it("emits terminal events only after the completion callback resolves", async () => {
+    let resolveComplete!: () => void;
+    const onComplete = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveComplete = resolve;
+        }),
+    );
+    const events: AgentChatEvent[] = [];
+
+    const run = startRun(
+      "run-terminal-after-save",
+      "thread-terminal-after-save",
+      async (send) => {
+        await Promise.resolve();
+        send({ type: "text", text: "saved first" });
+        send({ type: "done" });
+      },
+      onComplete,
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add((event) => events.push(event.event));
+
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+
+    expect(run.status).toBe("completed");
+    expect(events).toEqual([{ type: "text", text: "saved first" }]);
+    expect(
+      onComplete.mock.calls[0][0].events.map((event) => event.event),
+    ).toEqual([{ type: "text", text: "saved first" }, { type: "done" }]);
+    expect(insertRunEvent).toHaveBeenCalledTimes(1);
+    expect(insertRunEvent).toHaveBeenCalledWith(
+      "run-terminal-after-save",
+      0,
+      JSON.stringify({ type: "text", text: "saved first" }),
+    );
+    expect(updateRunStatusIfRunning).not.toHaveBeenCalledWith(
+      "run-terminal-after-save",
+      "completed",
+    );
+
+    resolveComplete();
+
+    await vi.waitFor(() => expect(events).toContainEqual({ type: "done" }));
+    expect(insertRunEvent).toHaveBeenCalledWith(
+      "run-terminal-after-save",
+      1,
+      JSON.stringify({ type: "done" }),
+    );
+    expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+      "run-terminal-after-save",
+      "completed",
+    );
+  });
+
+  it("marks runs errored when completion persistence fails", async () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const events: AgentChatEvent[] = [];
+    const run = startRun(
+      "run-completion-failed",
+      "thread-completion-failed",
+      async (send) => {
+        send({ type: "text", text: "not durable yet" });
+        send({ type: "done" });
+      },
+      async () => {
+        throw new Error("thread_data write failed");
+      },
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add((event) => events.push(event.event));
+
+    await vi.waitFor(() =>
+      expect(updateRunStatusIfRunning).toHaveBeenCalledWith(
+        "run-completion-failed",
+        "errored",
+      ),
+    );
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        error: "Agent response could not be saved.",
+      }),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("normalizes missing SQL abort reasons to user aborts", async () => {
+    vi.mocked(getRunAbortState).mockResolvedValue({ aborted: true });
+    let abortReason: unknown;
+
+    const run = startRun(
+      "run-sql-abort-default",
+      "thread-sql-abort-default",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              abortReason = signal.reason;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.advanceTimersByTimeAsync(1501);
+
+    expect(abortReason).toBe("user");
+    expect(run.abortReason).toBe("user");
+  });
+
+  it("closes SQL subscriptions cleanly for aborted runs without terminal events", async () => {
+    vi.mocked(getRunById).mockResolvedValue({
+      id: "run-sql-aborted",
+      threadId: "thread-sql-aborted",
+      status: "aborted",
+      startedAt: Date.now(),
+    });
+    vi.mocked(getRunEventsSince).mockResolvedValue([]);
+
+    const stream = subscribeToRun("run-sql-aborted", 0);
+    expect(stream).not.toBeNull();
+    const reader = stream!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+
+    for (let i = 0; i < 5; i++) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(decoder.decode(next.value));
+    }
+
+    expect(chunks.join("")).toContain('data: {"type":"done","seq":0}');
+    expect(getRunEventsSince).toHaveBeenCalledWith("run-sql-aborted", 0);
+  });
+
+  it("synthesizes done for completed SQL runs missing terminal events", async () => {
+    vi.mocked(getRunById).mockResolvedValue({
+      id: "run-sql-completed",
+      threadId: "thread-sql-completed",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    vi.mocked(getRunEventsSince).mockResolvedValue([]);
+
+    const stream = subscribeToRun("run-sql-completed", 0);
+    expect(stream).not.toBeNull();
+    const reader = stream!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+
+    for (let i = 0; i < 5; i++) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(decoder.decode(next.value));
+    }
+
+    expect(chunks.join("")).toContain('data: {"type":"done","seq":0}');
+  });
+
+  it("returns recently-completed SQL runs from /runs/active so reconnect can replay them", async () => {
+    // Memory miss — different isolate than the producer.
+    // SQL has the run in completed status with a recent startedAt.
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-recent-completed",
+      threadId: "thread-recent",
+      status: "completed",
+      startedAt: Date.now() - 1000,
+      heartbeatAt: Date.now() - 1000,
+      completedAt: Date.now() - 500,
+      lastProgressAt: Date.now() - 800,
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-recent");
+
+    expect(result).toMatchObject({
+      runId: "run-recent-completed",
+      threadId: "thread-recent",
+      turnId: "run-recent-completed",
+      status: "completed",
+      heartbeatAt: expect.any(Number),
+    });
+    // Confirm we passed includeTerminal so SQL surfaced a non-running row.
+    expect(getRunByThread).toHaveBeenCalledWith("thread-recent", {
+      includeTerminal: true,
+    });
+  });
+
+  it("ignores stale terminal runs older than the reconnect window", async () => {
+    const completedAt = Date.now() - TERMINAL_RUN_RECONNECT_WINDOW_MS - 60_000;
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-old-completed",
+      threadId: "thread-old",
+      status: "completed",
+      startedAt: completedAt - 5_000,
+      heartbeatAt: null,
+      completedAt,
+      lastProgressAt: null,
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-old");
+
+    expect(result).toBeNull();
+  });
+
+  it("uses completed_at (not started_at) for the reconnect window so long-running tasks are still reachable", async () => {
+    // The run started long enough ago that it would fall outside the window
+    // if we measured from startedAt — but it completed seconds ago, which is
+    // when the user actually disconnected. A senior engineer reconnecting
+    // here expects to replay the synthesized terminal events, not to retry
+    // the POST.
+    const startedAt = Date.now() - TERMINAL_RUN_RECONNECT_WINDOW_MS - 120_000;
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-long-then-recent-complete",
+      threadId: "thread-long",
+      status: "completed",
+      startedAt,
+      heartbeatAt: Date.now() - 5_000,
+      completedAt: Date.now() - 2_000,
+      lastProgressAt: Date.now() - 5_000,
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-long");
+
+    expect(result).toMatchObject({
+      runId: "run-long-then-recent-complete",
+      status: "completed",
+    });
+  });
+
+  it("falls back to heartbeat_at when completed_at is missing on legacy rows", async () => {
+    // Older deployments may have terminal rows without a completed_at value.
+    // The reconnect window should still work — fall back to the freshest
+    // signal we have (heartbeat) before reaching for startedAt.
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-legacy-no-completed-at",
+      threadId: "thread-legacy",
+      status: "errored",
+      startedAt: Date.now() - TERMINAL_RUN_RECONNECT_WINDOW_MS - 120_000,
+      heartbeatAt: Date.now() - 3_000,
+      completedAt: null,
+      lastProgressAt: null,
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-legacy");
+
+    expect(result).toMatchObject({
+      runId: "run-legacy-no-completed-at",
+      status: "errored",
+    });
+  });
+
+  it("returns recently-errored SQL runs so the client can reconnect to the synthesized error", async () => {
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-recent-errored",
+      threadId: "thread-errored",
+      status: "errored",
+      startedAt: Date.now() - 1000,
+      heartbeatAt: null,
+      completedAt: Date.now() - 500,
+      lastProgressAt: null,
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-errored");
+
+    expect(result).toMatchObject({
+      runId: "run-recent-errored",
+      status: "errored",
+    });
+  });
+
+  it("enriches in-memory active runs with SQL dispatch metadata", async () => {
+    const run = startRun(
+      "run-mem-background",
+      "thread-mem-background",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    );
+    vi.mocked(getRunByThread).mockResolvedValueOnce({
+      id: "run-mem-background",
+      threadId: "thread-mem-background",
+      status: "running",
+      startedAt: Date.now() - 5_000,
+      heartbeatAt: Date.now() - 1_000,
+      completedAt: null,
+      lastProgressAt: Date.now() - 1_000,
+      dispatchMode: "background-processing",
+      terminalReason: null,
+      diagStage: '{"stage":"worker_started","at":1}',
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-mem-background");
+
+    expect(result).toMatchObject({
+      runId: "run-mem-background",
+      status: "running",
+      dispatchMode: "background-processing",
+      terminalReason: null,
+      diagStage: '{"stage":"worker_started","at":1}',
+    });
+    abortRun(run.runId, "test");
+  });
+
+  it("prefers terminal SQL truth over a stale in-memory running buffer", async () => {
+    const run = startRun(
+      "run-mem-terminal",
+      "thread-mem-terminal",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    );
+    vi.mocked(getRunByThread).mockResolvedValueOnce({
+      id: "run-mem-terminal",
+      threadId: "thread-mem-terminal",
+      status: "completed",
+      startedAt: Date.now() - 120_000,
+      heartbeatAt: Date.now() - 5_000,
+      completedAt: Date.now() - 2_000,
+      lastProgressAt: Date.now() - 3_000,
+      dispatchMode: "background-processing",
+      terminalReason: "done",
+      diagStage: '{"stage":"completed","at":1}',
+    });
+
+    const result = await getActiveRunForThreadAsync("thread-mem-terminal");
+
+    expect(result).toMatchObject({
+      runId: "run-mem-terminal",
+      status: "completed",
+      dispatchMode: "background-processing",
+      terminalReason: "done",
+    });
+    abortRun(run.runId, "test");
+  });
+
+  // ─── FALLBACK HARDENING: unclaimed background run recovery ──────────────────
+  it("recovers an unclaimed-stale background run (202 acked, worker never started)", async () => {
+    // dispatch_mode still 'background' (never flipped to 'background-processing')
+    // means the bg-fn worker silently died. The read path must recover it.
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-unclaimed",
+      threadId: "thread-unclaimed",
+      status: "running",
+      startedAt: Date.now() - 30_000,
+      heartbeatAt: Date.now() - 30_000,
+      completedAt: null,
+      lastProgressAt: null,
+      dispatchMode: "background",
+      diagStage: null,
+    });
+    vi.mocked(reapUnclaimedBackgroundRun).mockResolvedValueOnce(true);
+    vi.mocked(reapIfStale).mockClear();
+
+    const result = await getActiveRunForThreadAsync("thread-unclaimed");
+
+    // Recovered → the read returns null (run no longer "active"), and we never
+    // fell through to the generic stale reaper.
+    expect(result).toBeNull();
+    expect(reapUnclaimedBackgroundRun).toHaveBeenCalledWith("run-unclaimed");
+    expect(reapIfStale).not.toHaveBeenCalled();
+  });
+
+  it("does NOT attempt unclaimed recovery for a claimed (background-processing) run", async () => {
+    vi.mocked(getRunByThread).mockResolvedValue({
+      id: "run-processing",
+      threadId: "thread-processing",
+      status: "running",
+      startedAt: Date.now() - 5_000,
+      heartbeatAt: Date.now() - 1_000,
+      completedAt: null,
+      lastProgressAt: Date.now() - 1_000,
+      dispatchMode: "background-processing",
+      diagStage: '{"stage":"worker_started","at":1}',
+    });
+    vi.mocked(reapUnclaimedBackgroundRun).mockClear();
+
+    const result = await getActiveRunForThreadAsync("thread-processing");
+
+    // A claimed, heartbeating worker is left alone and its diagnostics surface.
+    expect(reapUnclaimedBackgroundRun).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      runId: "run-processing",
+      status: "running",
+      dispatchMode: "background-processing",
+      diagStage: '{"stage":"worker_started","at":1}',
+    });
+  });
+
+  it("synthesizes a friendly stale-run error for errored SQL runs missing terminal events and heals SQL", async () => {
+    vi.mocked(getRunById).mockResolvedValue({
+      id: "run-sql-errored",
+      threadId: "thread-sql-errored",
+      status: "errored",
+      startedAt: Date.now(),
+    });
+    vi.mocked(getRunEventsSince).mockResolvedValue([]);
+    vi.mocked(ensureTerminalRunEvent).mockClear();
+
+    const stream = subscribeToRun("run-sql-errored", 0);
+    expect(stream).not.toBeNull();
+    const reader = stream!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+
+    for (let i = 0; i < 5; i++) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(decoder.decode(next.value));
+    }
+
+    const output = chunks.join("");
+    expect(output).toContain('"type":"error"');
+    expect(output).toContain('"errorCode":"stale_run"');
+    expect(output).toContain('"recoverable":true');
+    // Self-heal: persist the synthesized terminal event back to SQL so future
+    // reconnects replay it normally instead of regenerating it each time.
+    expect(ensureTerminalRunEvent).toHaveBeenCalledWith(
+      "run-sql-errored",
+      expect.objectContaining({ errorCode: "stale_run" }),
+    );
+  });
+
+  it("still streams the synthesized stale-run error when persistence to SQL fails", async () => {
+    vi.mocked(getRunById).mockResolvedValue({
+      id: "run-sql-errored-persist-fail",
+      threadId: "thread-persist-fail",
+      status: "errored",
+      startedAt: Date.now(),
+    });
+    vi.mocked(getRunEventsSince).mockResolvedValue([]);
+    vi.mocked(ensureTerminalRunEvent).mockRejectedValueOnce(
+      new Error("DB unavailable"),
+    );
+
+    const stream = subscribeToRun("run-sql-errored-persist-fail", 0);
+    expect(stream).not.toBeNull();
+    const reader = stream!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+
+    for (let i = 0; i < 5; i++) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(decoder.decode(next.value));
+    }
+
+    const output = chunks.join("");
+    expect(output).toContain('"errorCode":"stale_run"');
+  });
+
+  // Fix 1a/b: zombie self-abort — run whose row was reaped must self-abort
+  it("self-aborts and does not overwrite status when the SQL row is no longer running", async () => {
+    // Simulate a run that gets reaped mid-execution: the SQL row flips to
+    // 'errored' after the heartbeat interval fires and checkSqlAbort reads it.
+    vi.mocked(getRunStatus).mockResolvedValueOnce("errored");
+
+    let abortFired = false;
+    const run = startRun(
+      "run-zombie-reap",
+      "thread-zombie-reap",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            abortFired = true;
+            resolve();
+          });
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    // Advance past the 3s checkSqlAbort threshold
+    await vi.advanceTimersByTimeAsync(3001);
+
+    expect(abortFired).toBe(true);
+    // The zombie must NOT have written a terminal status on top of the reaper's
+    // 'errored' write — the conditional updateRunStatusIfRunning call should
+    // have been skipped because the run was aborted (status="aborted").
+    expect(run.abortReason).toBe("displaced");
+  });
+
+  it("uses a conditional WHERE status=running write so a reaped row is not overwritten", async () => {
+    // Simulate the reaper having flipped the row to 'errored'. The zombie's
+    // own terminal write must use updateRunStatusIfRunning (WHERE id=? AND
+    // status='running') so it is a no-op when the row is already errored.
+    // The mock returns false (rowsAffected=0) to simulate the row being gone.
+    vi.mocked(updateRunStatusIfRunning).mockResolvedValue(false);
+    vi.mocked(getRunStatus).mockResolvedValue("errored");
+
+    startRun(
+      "run-no-clobber",
+      "thread-no-clobber",
+      async (_send, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+
+    await vi.advanceTimersByTimeAsync(3001);
+    // Wait for the run to finish winding down (status flips to aborted)
+    await vi.waitFor(() => expect(updateRunStatusIfRunning).toHaveBeenCalled());
+    // The unconditional updateRunStatus must NOT have been called — only the
+    // guarded conditional variant is allowed on the terminal status write path.
+    expect(updateRunStatus).not.toHaveBeenCalledWith(
+      "run-no-clobber",
+      expect.anything(),
+    );
+  });
+
+  // Fix 3: ordered event persistence
+  it("chains event persistence so inserts commit in seq order", async () => {
+    const persistOrder: number[] = [];
+    let resolveSeq0!: () => void;
+    const seq0Barrier = new Promise<void>((r) => {
+      resolveSeq0 = r;
+    });
+
+    vi.mocked(insertRunEvent).mockImplementation(async (_runId, seq) => {
+      if (seq === 0) {
+        // seq=0 is intentionally slow
+        await seq0Barrier;
+      }
+      persistOrder.push(seq);
+    });
+
+    const run = startRun(
+      "run-persist-order",
+      "thread-persist-order",
+      async (send) => {
+        send({ type: "text", text: "first" }); // seq 0
+        send({ type: "text", text: "second" }); // seq 1
+      },
+      undefined,
+      { softTimeoutMs: 0 },
+    );
+    run.subscribers.add(() => {});
+
+    // Let the run complete; seq=1 insert would normally beat seq=0 without the chain
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // seq=1 must not have committed yet because seq=0 is still pending
+    expect(persistOrder).not.toContain(1);
+
+    // Release seq=0 — seq=1 should follow
+    resolveSeq0();
+    await vi.waitFor(() => expect(persistOrder).toContain(1));
+
+    // Order must be preserved: seq=0 before seq=1
+    expect(persistOrder.indexOf(0)).toBeLessThan(persistOrder.indexOf(1));
+  });
+
+  // ─── No-progress backstop (RUN_NO_PROGRESS_HARD_TIMEOUT_MS) ────────────────
+  // Timer-driven, independent of the in-loop watchdogs: catches a stall in a
+  // segment that never emits a real-progress event (only keepalives), while
+  // leaving a run with a tool genuinely in flight alone.
+  describe("no-progress backstop", () => {
+    it("exports foreground and background backstop constants", () => {
+      expect(RUN_NO_PROGRESS_HARD_TIMEOUT_MS).toBe(150_000);
+      expect(DEFAULT_BACKGROUND_NO_PROGRESS_TIMEOUT_MS).toBe(12 * 60_000);
+      expect(DEFAULT_BACKGROUND_NO_PROGRESS_TIMEOUT_MS).toBeLessThan(
+        BACKGROUND_SOFT_TIMEOUT_CEILING_MS,
+      );
+    });
+
+    it("checkpoints via auto_continue(no_progress) and aborts when only keepalives stream past the window", async () => {
+      const events: AgentChatEvent[] = [];
+      let aborted = false;
+      let abortReason: unknown;
+
+      const run = startRun(
+        "run-no-progress-keepalive-only",
+        "thread-no-progress-keepalive-only",
+        async (send, signal) => {
+          // Emit a keepalive every 1.5s (piggybacked on the heartbeat cadence)
+          // forever — none of these count as real progress.
+          const keepaliveTimer = setInterval(() => {
+            send({ type: "stream_keepalive" });
+          }, 1500);
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              clearInterval(keepaliveTimer);
+              aborted = true;
+              abortReason = signal.reason;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        // useHostedSoftTimeoutDefault would normally arm the backstop; use an
+        // explicit small override instead for a fast, deterministic test.
+        { softTimeoutMs: 0, noProgressTimeoutMs: 5_000 },
+      );
+      run.subscribers.add((event) => events.push(event.event));
+
+      // The backstop check piggybacks on the 1.5s heartbeat interval, so with
+      // a 5s window it fires at the first heartbeat tick past the window (t=6s).
+      await vi.advanceTimersByTimeAsync(6_001);
+
+      expect(aborted).toBe(true);
+      expect(abortReason).toBe("no_progress");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "auto_continue",
+          reason: "no_progress",
+        }),
+      );
+      expect(run.status).toBe("completed");
+    });
+
+    it("does NOT backstop a run with a tool_start in flight (no tool_done yet)", async () => {
+      let aborted = false;
+
+      const run = startRun(
+        "run-no-progress-tool-in-flight",
+        "thread-no-progress-tool-in-flight",
+        async (send, signal) => {
+          send({
+            type: "tool_start",
+            tool: "long-running-tool",
+            id: "call-1",
+            input: {},
+          });
+          // No tool_done — simulate a tool that legitimately runs long without
+          // emitting anything, well past the no-progress window.
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        { softTimeoutMs: 0, noProgressTimeoutMs: 5_000 },
+      );
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(aborted).toBe(false);
+      expect(run.status).toBe("running");
+
+      // Clean up: finish the tool and let the run wind down.
+      expect(abortRun("run-no-progress-tool-in-flight")).toBe(true);
+      await vi.waitFor(() => expect(aborted).toBe(true));
+    });
+
+    it("does NOT backstop a run with an agent_call in flight (status start, no done/error yet)", async () => {
+      let aborted = false;
+
+      const run = startRun(
+        "run-no-progress-agent-call-in-flight",
+        "thread-no-progress-agent-call-in-flight",
+        async (send, signal) => {
+          send({ type: "agent_call", agent: "sub-agent", status: "start" });
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        { softTimeoutMs: 0, noProgressTimeoutMs: 5_000 },
+      );
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(aborted).toBe(false);
+      expect(run.status).toBe("running");
+
+      expect(abortRun("run-no-progress-agent-call-in-flight")).toBe(true);
+      await vi.waitFor(() => expect(aborted).toBe(true));
+    });
+
+    it("a real progress event resets the no-progress window", async () => {
+      let aborted = false;
+
+      const run = startRun(
+        "run-no-progress-reset-by-progress",
+        "thread-no-progress-reset-by-progress",
+        async (send, signal) => {
+          // Real progress (text) at t=3s, well before the 5s window elapses —
+          // this must push the deadline out to t=8s rather than firing at t=5s.
+          setTimeout(
+            () => send({ type: "text", text: "still working" }),
+            3_000,
+          );
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        { softTimeoutMs: 0, noProgressTimeoutMs: 5_000 },
+      );
+      run.subscribers.add(() => {});
+
+      // Past the original 5s deadline, but within 5s of the t=3s progress event.
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(aborted).toBe(false);
+      expect(run.status).toBe("running");
+
+      // Now past 5s from the reset point (t=3s + 5s = t=8s).
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(aborted).toBe(true);
+      expect(run.status).toBe("completed");
+    });
+
+    it("resolves a tool_start/tool_done pair back to zero in-flight, so the backstop can fire again afterward", async () => {
+      let aborted = false;
+      let abortReason: unknown;
+
+      const run = startRun(
+        "run-no-progress-after-tool-completes",
+        "thread-no-progress-after-tool-completes",
+        async (send, signal) => {
+          send({
+            type: "tool_start",
+            tool: "quick-tool",
+            id: "call-1",
+            input: {},
+          });
+          setTimeout(() => {
+            send({
+              type: "tool_done",
+              tool: "quick-tool",
+              id: "call-1",
+              result: "ok",
+            });
+          }, 1_000);
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              abortReason = signal.reason;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        { softTimeoutMs: 0, noProgressTimeoutMs: 5_000 },
+      );
+      run.subscribers.add(() => {});
+
+      // tool_done itself counts as real progress (shouldBumpProgressForEvent
+      // returns true for it), so the window restarts from t=1s. It should not
+      // fire at the original t=5s deadline...
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(aborted).toBe(false);
+
+      // ...but does fire once 5s have elapsed since the tool_done at t=1s.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(aborted).toBe(true);
+      expect(abortReason).toBe("no_progress");
+    });
+
+    it("is disabled by default (noProgressTimeoutMs=0) when no soft-timeout regime is active (non-hosted)", async () => {
+      let aborted = false;
+
+      const run = startRun(
+        "run-no-progress-disabled-default",
+        "thread-no-progress-disabled-default",
+        async (send, signal) => {
+          const keepaliveTimer = setInterval(() => {
+            send({ type: "stream_keepalive" });
+          }, 1500);
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              clearInterval(keepaliveTimer);
+              aborted = true;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        // softTimeoutMs: 0 (local/non-hosted default) and no explicit
+        // noProgressTimeoutMs override — the backstop must resolve to disabled.
+        { softTimeoutMs: 0 },
+      );
+
+      // Advance well past RUN_NO_PROGRESS_HARD_TIMEOUT_MS (150s) — still no abort.
+      await vi.advanceTimersByTimeAsync(
+        RUN_NO_PROGRESS_HARD_TIMEOUT_MS + 10_000,
+      );
+
+      expect(aborted).toBe(false);
+      expect(run.status).toBe("running");
+
+      expect(abortRun("run-no-progress-disabled-default")).toBe(true);
+      await vi.waitFor(() => expect(aborted).toBe(true));
+    });
+
+    it("is armed with the default 150s window when a foreground soft-timeout regime is active and no override is given", async () => {
+      let aborted = false;
+      let abortReason: unknown;
+
+      const run = startRun(
+        "run-no-progress-hosted-default-armed",
+        "thread-no-progress-hosted-default-armed",
+        async (send, signal) => {
+          const keepaliveTimer = setInterval(() => {
+            send({ type: "stream_keepalive" });
+          }, 1500);
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              clearInterval(keepaliveTimer);
+              aborted = true;
+              abortReason = signal.reason;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        // A soft timeout far beyond the no-progress window is active, but this
+        // is still foreground mode (no backgroundFunction flag), so the 150s
+        // hosted backstop remains the default.
+        { softTimeoutMs: BACKGROUND_SOFT_TIMEOUT_CEILING_MS },
+      );
+      run.subscribers.add(() => {});
+
+      await vi.advanceTimersByTimeAsync(RUN_NO_PROGRESS_HARD_TIMEOUT_MS + 1);
+
+      expect(aborted).toBe(true);
+      expect(abortReason).toBe("no_progress");
+      expect(run.status).toBe("completed");
+    });
+
+    it("uses the wider durable-background no-progress window by default", async () => {
+      let aborted = false;
+      let abortReason: unknown;
+
+      const run = startRun(
+        "run-no-progress-background-default-armed",
+        "thread-no-progress-background-default-armed",
+        async (send, signal) => {
+          const keepaliveTimer = setInterval(() => {
+            send({ type: "stream_keepalive" });
+          }, 1500);
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              clearInterval(keepaliveTimer);
+              aborted = true;
+              abortReason = signal.reason;
+              resolve();
+            });
+          });
+        },
+        undefined,
+        {
+          softTimeoutMs: BACKGROUND_SOFT_TIMEOUT_CEILING_MS,
+          backgroundFunction: true,
+        },
+      );
+      run.subscribers.add(() => {});
+
+      await vi.advanceTimersByTimeAsync(RUN_NO_PROGRESS_HARD_TIMEOUT_MS + 1);
+      expect(aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_BACKGROUND_NO_PROGRESS_TIMEOUT_MS -
+          RUN_NO_PROGRESS_HARD_TIMEOUT_MS +
+          1_500,
+      );
+
+      expect(aborted).toBe(true);
+      expect(abortReason).toBe("no_progress");
+      expect(run.status).toBe("completed");
+    });
+  });
+});
